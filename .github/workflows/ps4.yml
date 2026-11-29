@@ -3,7 +3,7 @@ name: Build PS4 diag PKG
 on:
   push:
     branches: [main]
-    paths: ['ps4/**', '.github/workflows/ps4.yml']
+    paths: ['src/**', '.github/workflows/ps4.yml']
   workflow_dispatch:
 
 permissions:
@@ -66,16 +66,22 @@ jobs:
         run: |
           git clone --depth 1 --branch $OO_TAG \
             https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
-          ls -la work/oo-src/samples/hello_world
+          echo "--- samples/hello_world:"
+          find work/oo-src/samples/hello_world -maxdepth 3 | head -n 80
 
       - name: Prepare project from hello_world sample
         run: |
+          set -e
           rm -rf build
           cp -r work/oo-src/samples/hello_world build
-          test -d build/src || { echo "::error::В шаблоне нет папки src"; exit 1; }
-          rm -f build/src/*.c
-          cp ps4/src/*.c build/src/
-          ls -R build | head -n 80
+          SRC_DIR=$(find build -name 'main.c' -print -quit | xargs -r dirname)
+          test -n "$SRC_DIR" || { echo "::error::В шаблоне нет main.c"; find build | head -n 80; exit 1; }
+          echo "Исходники шаблона: $SRC_DIR"
+          test -n "$(ls src/*.c 2>/dev/null)" || { echo "::error::В корне репозитория нет src/*.c"; ls -la src; exit 1; }
+          rm -f "$SRC_DIR"/*.c
+          cp src/*.c "$SRC_DIR"/
+          echo "--- проект после подстановки:"
+          find build -maxdepth 3 | head -n 80
 
       - name: Build PKG
         shell: bash
