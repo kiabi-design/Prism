@@ -3,18 +3,15 @@ name: Build PS4 diag PKG
 on:
   push:
     branches: [main]
-    paths:
-      - 'src/**'
-      - '.github/workflows/ps4.yml'
-  pull_request:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - '.github/workflows/ps4.yml'
+    paths: ['ps4/**', '.github/workflows/ps4.yml']
   workflow_dispatch:
 
 permissions:
   contents: write
+
+env:
+  OO_TAG: v0.5.4
+  LLVM_VER: 18.1.8
 
 jobs:
   pkg:
@@ -22,91 +19,70 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: List OpenOrbis release assets
+      - name: Find SDK archive in OpenOrbis release v0.5.4
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases --paginate \
-            --jq '.[] | .tag_name as $t | .assets[] | "\($t) \(.name) \(.browser_download_url)"' \
-            | tee assets.txt
-          URL=$(grep -E '\.(tar\.gz|zip)' assets.txt | head -n1 | awk '{print $3}')
-          test -n "$URL" || { echo "::error::В релизах OpenOrbis нет архивов."; exit 1; }
-          echo "TOOLCHAIN_URL=$URL" >> "$GITHUB_ENV"
-          echo "Выбран архив: $URL"
+          gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/$OO_TAG \
+            --jq '.assets[] | "\(.name) \(.browser_download_url)"' | tee sdk-assets.txt
+          URL=$(grep -E '\.(tar\.gz|zip)' sdk-assets.txt | head -n1 | awk '{print $2}')
+          test -n "$URL" || { echo "::error::В релизе $OO_TAG нет архива SDK. Список выше."; exit 1; }
+          echo "SDK_URL=$URL" >> "$GITHUB_ENV"
+          echo "SDK: $URL"
 
-      - name: Download and unpack toolchain
+      - name: Download and unpack SDK
         run: |
           set -e
-          mkdir -p ci-ooz/dl ci-ooz/sdk
-          curl -fSL --retry 3 --retry-delay 2 "$TOOLCHAIN_URL" -o ci-ooz/dl/asset
-          case "$TOOLCHAIN_URL" in
-            *.zip)
-              command -v unzip >/dev/null || (sudo apt-get update && sudo apt-get install -y unzip)
-              unzip -q ci-ooz/dl/asset -d ci-ooz/sdk
-              ;;
-            *)
-              tar -xzf ci-ooz/dl/asset -C ci-ooz/sdk
-              ;;
+          mkdir -p work/sdk
+          curl -fL "$SDK_URL" -o work/sdk-asset
+          case "$SDK_URL" in
+            *.zip) unzip -q work/sdk-asset -d work/sdk ;;
+            *)     tar -xzf work/sdk-asset -C work/sdk ;;
           esac
-          INC=$(find ci-ooz/sdk -type d -path '*/include/orbis' | head -n1)
-          test -n "$INC" || { echo "::error::В архиве нет include/orbis"; find ci-ooz/sdk -maxdepth 3; exit 1; }
+          INC=$(find work/sdk -type d -path '*/include/orbis' | head -n1)
+          test -n "$INC" || { echo "::error::В архиве нет include/orbis"; find work/sdk -maxdepth 3 | head -n 80; exit 1; }
           ROOT=$(dirname "$(dirname "$INC")")
-          mv "$ROOT" ci-ooz/sdk-root
+          mv "$ROOT" work/ooz
+          chmod -R +x work/ooz/bin 2>/dev/null || true
+          echo "OO_PS4_TOOLCHAIN=$GITHUB_WORKSPACE/work/ooz" >> "$GITHUB_ENV"
+          ls -la work/ooz | head -n 40
 
-      - name: Write Dockerfile for toolchain image
+      - name: Install LLVM 18.1.8 (Clang and LLD)
         run: |
-          cat > ci-ooz/Dockerfile << 'EOF'
-          FROM ubuntu:20.04
-          ENV DEBIAN_FRONTEND=noninteractive
-          RUN apt-get update && \
-              apt-get install -y --no-install-recommends \
-                build-essential make ca-certificates \
-                clang-12 lld-12 llvm-12 libicu66 libssl1.1 && \
-              rm -rf /var/lib/apt/lists/* && \
-              ln -sf /usr/bin/clang-12 /usr/local/bin/clang && \
-              ln -sf /usr/bin/clang-12 /usr/local/bin/clang++ && \
-              ln -sf /usr/bin/ld.lld-12 /usr/local/bin/ld.lld
-          COPY sdk-root /opt/ooz
-          RUN chmod -R a+rx /opt/ooz/bin 2>/dev/null || true
-          ENV OO_PS4_TOOLCHAIN=/opt/ooz
-          ENV PATH=/opt/ooz/bin/linux:$PATH
-          EOF
+          set -e
+          URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/clang+llvm-${LLVM_VER}-x86_64-linux-gnu-ubuntu-18.04.tar.xz"
+          curl -fL "$URL" -o work/llvm.tar.xz
+          mkdir -p work/llvm
+          tar -xJf work/llvm.tar.xz -C work/llvm --strip-components=1
+          echo "$GITHUB_WORKSPACE/work/llvm/bin" >> "$GITHUB_PATH"
+          "$GITHUB_WORKSPACE/work/llvm/bin/clang" --version
+          "$GITHUB_WORKSPACE/work/llvm/bin/ld.lld" --version
 
-      - name: Build toolchain image
+      - name: Clone OpenOrbis sample project
         run: |
-          set -o pipefail
-          docker build --progress=plain -t openorbis ci-ooz 2>&1 | tee docker-build.log
-          docker image inspect openorbis >/dev/null 2>&1
-
-      - name: Clone OpenOrbis repo for sample project
-        run: |
-          git clone --depth 1 --recursive \
-            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git ooz/src
+          git clone --depth 1 --branch $OO_TAG \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
+          ls -la work/oo-src/samples/hello_world
 
       - name: Prepare project from hello_world sample
         run: |
-          set -e
           rm -rf build
-          cp -r ooz/src/samples/hello_world build
-
-          ls -la src
-          if [ -d build/src ]; then
-            rm -f build/src/*.c build/src/*.cpp
-            cp src/*.c src/*.cpp build/src/ 2>/dev/null || cp src/*.c build/src/
-          else
-            rm -f build/*.c build/*.cpp
-            cp src/*.c src/*.cpp build/ 2>/dev/null || cp src/*.c build/
-          fi
-
+          cp -r work/oo-src/samples/hello_world build
+          test -d build/src || { echo "::error::В шаблоне нет папки src"; exit 1; }
+          rm -f build/src/*.c
+          cp ps4/src/*.c build/src/
           ls -R build | head -n 80
 
-      - name: Build PKG inside container
+      - name: Build PKG
+        shell: bash
         run: |
           set -o pipefail
-          docker run --rm -v "$GITHUB_WORKSPACE/build:/project" -w /project openorbis \
-            bash -c 'make' 2>&1 | tee build.log
-          test -n "$(find build -name '*.pkg' -print -quit)"
+          cd build
+          make 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          cd "$GITHUB_WORKSPACE"
+          test -n "$(find build -name '*.pkg' -print -quit)" \
+            || { echo "::error::PKG не создан. Конец build.log:"; tail -n 100 build.log; exit 1; }
 
       - name: Collect PKG
         run: |
@@ -120,8 +96,7 @@ jobs:
           path: |
             out/PRISM_DIAG.pkg
             build.log
-            docker-build.log
-            assets.txt
+            sdk-assets.txt
           if-no-files-found: warn
 
       - name: Release on tag
