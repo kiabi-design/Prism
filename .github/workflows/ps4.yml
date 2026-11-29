@@ -51,6 +51,9 @@ jobs:
       - name: Install LLVM 18.1.8 (Clang and LLD)
         run: |
           set -e
+          # LLVM 18.1.8 собран для Ubuntu 18.04 и нуждается в libtinfo.so.5
+          sudo apt-get update
+          sudo apt-get install -y libtinfo5
           URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/clang+llvm-${LLVM_VER}-x86_64-linux-gnu-ubuntu-18.04.tar.xz"
           curl -fL "$URL" -o work/llvm.tar.xz
           mkdir -p work/llvm
