@@ -27,9 +27,8 @@ jobs:
           gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/$OO_TAG \
             --jq '.assets[] | "\(.name) \(.browser_download_url)"' | tee sdk-assets.txt
           URL=$(grep -E '\.(tar\.gz|zip)' sdk-assets.txt | head -n1 | awk '{print $2}')
-          test -n "$URL" || { echo "::error::В релизе $OO_TAG нет архива SDK. Список выше."; exit 1; }
+          test -n "$URL" || { echo "::error::В релизе $OO_TAG нет архива SDK."; exit 1; }
           echo "SDK_URL=$URL" >> "$GITHUB_ENV"
-          echo "SDK: $URL"
 
       - name: Download and unpack SDK
         run: |
@@ -41,12 +40,11 @@ jobs:
             *)     tar -xzf work/sdk-asset -C work/sdk ;;
           esac
           INC=$(find work/sdk -type d -path '*/include/orbis' | head -n1)
-          test -n "$INC" || { echo "::error::В архиве нет include/orbis"; find work/sdk -maxdepth 3 | head -n 80; exit 1; }
+          test -n "$INC" || { echo "::error::В архиве нет include/orbis"; exit 1; }
           ROOT=$(dirname "$(dirname "$INC")")
           mv "$ROOT" work/ooz
           chmod -R +x work/ooz/bin 2>/dev/null || true
           echo "OO_PS4_TOOLCHAIN=$GITHUB_WORKSPACE/work/ooz" >> "$GITHUB_ENV"
-          ls -la work/ooz | head -n 40
 
       - name: Install LLVM 18.1.8 (Clang and LLD)
         run: |
@@ -59,59 +57,66 @@ jobs:
           mkdir -p work/llvm
           tar -xJf work/llvm.tar.xz -C work/llvm --strip-components=1
           echo "$GITHUB_WORKSPACE/work/llvm/bin" >> "$GITHUB_PATH"
-          "$GITHUB_WORKSPACE/work/llvm/bin/clang" --version
-          "$GITHUB_WORKSPACE/work/llvm/bin/ld.lld" --version
+          clang --version
+          ld.lld --version
 
-      - name: Clone OpenOrbis sample project
-        run: |
-          git clone --depth 1 --branch $OO_TAG \
-            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
-
-      - name: Prepare project from hello_world sample
+      - name: Create project folder (CI builds its own project)
         run: |
           set -e
-          rm -rf build
-          cp -r work/oo-src/samples/hello_world build
-          test -n "$(ls src/*.c 2>/dev/null)" || { echo "::error::В корне репозитория нет src/*.c"; ls -la src; exit 1; }
-          cp src/*.c build/hello_world/
+          rm -rf project
+          mkdir -p project/src project/sce_sys
+          # Исходный код берём из корня репозитория: src/main.c
+          test -n "$(ls src/*.c 2>/dev/null)" || { echo "::error::Нет src/*.c"; exit 1; }
+          cp src/*.c project/src/
+          # Иконка из SDK-шаблона, если есть
+          ICON=$(find work/oo-src 2>/dev/null | head -n0) || true
+          cat > project/build.sh << 'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          OO="$OO_PS4_TOOLCHAIN"
+          TOOLS="$OO/bin/linux"
+          mkdir -p build
+          echo "=== компиляция ==="
+          clang -target x86_64-scei-ps4 -fPIC -fno-builtin \
+            -ffunction-sections -fdata-sections -O2 -Wall \
+            -isystem "$OO/include" -c src/main.c -o build/main.o
+          echo "=== линковка ==="
+          ld.lld build/main.o -o build/eboot.elf -m elf_x86_64 -pie \
+            --script "$OO/link.x" --eh-frame-hdr -L"$OO/lib" \
+            -lc -lkernel -lc++ "$OO/lib/crt1.o"
+          echo "=== справка create-fself ==="
+          "$TOOLS/create-fself" --help || true
+          echo "=== инструменты SDK ==="
+          ls "$TOOLS"
+          EOF
+          chmod +x project/build.sh
 
-      - name: Show Makefile and build plan
-        working-directory: build
+      - name: Build ELF
+        working-directory: project
+        run: ./build.sh 2>&1 | tee ../build.log
+
+      - name: Try to package PKG (справка инструментов в логе)
+        continue-on-error: true
+        working-directory: project
         run: |
-          echo "=== Makefile ==="
-          cat Makefile
-          echo "=== Дерево проекта ==="
-          find . -maxdepth 3 -not -path '*/.git*' | sort
-          echo "=== План сборки (make -n) ==="
-          make -n 2>&1 | head -n 200 || true
+          TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
+          echo "=== create-gp4 help ==="
+          "$TOOLS/create-gp4" --help 2>&1 | tee -a ../pkg.log || true
+          echo "=== справка по файлам SDK ==="
+          ls -la "$OO_PS4_TOOLCHAIN/bin/linux" | tee -a ../pkg.log
+          echo "PKG пока не собирается: нужны флаги create-gp4 и инструмента упаковки"
+          exit 1
 
-      - name: Build PKG
-        shell: bash
-        run: |
-          set -o pipefail
-          cd build
-          make 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-          cd "$GITHUB_WORKSPACE"
-          test -n "$(find build -name '*.pkg' -print -quit)" \
-            || { echo "::error::PKG не создан. Конец build.log:"; tail -n 150 build.log; exit 1; }
-
-      - name: Collect PKG
+      - name: Collect artifacts
+        if: always()
         run: |
           mkdir -p out
-          cp "$(find build -name '*.pkg' -print -quit)" out/PRISM_DIAG.pkg
+          cp project/build/eboot.elf out/ 2>/dev/null || true
+          cp build.log pkg.log out/ 2>/dev/null || true
 
       - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: prism-ps4-diag
-          path: |
-            out/PRISM_DIAG.pkg
-            build.log
-            sdk-assets.txt
+          path: out/
           if-no-files-found: warn
-
-      - name: Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: out/PRISM_DIAG.pkg
