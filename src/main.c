@@ -22,6 +22,12 @@
 // SCE_HTTP_HEADER_OVERWRITE = 1
 #define PRISM_HTTP_HEADER_OVERWRITE 1
 
+// Публичная sceSysmoduleLoadModule принимает uint16_t id.
+// Младшие 16 бит внутренних констант ORBIS_SYSMODULE_INTERNAL_* — номер модуля.
+#define PRISM_MOD_NET  ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_NET  & 0xFFFF))
+#define PRISM_MOD_SSL  ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_SSL  & 0xFFFF))
+#define PRISM_MOD_HTTP ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_HTTP & 0xFFFF))
+
 #define TEST_URL  "https://superpsx.com/XXXXX"   // замените на вашу ссылку (ключ можно заменить на XXX)
 #define LOG_DIR   "/mnt/usb0/prism"
 #define LOG_FILE  LOG_DIR "/diag.log"
@@ -80,11 +86,10 @@ static int testWrite(void) {
 }
 
 static void checkHttpsRange(void) {
-    // Внутренние модули сети загружаем через Internal-вызов.
-    int m1 = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
-    int m2 = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL);
-    int m3 = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP);
-    logmsg("[sysmodule] net=%x ssl=%x http=%x\n", m1, m2, m3);
+    int m1 = sceSysmoduleLoadModule(PRISM_MOD_NET);
+    int m2 = sceSysmoduleLoadModule(PRISM_MOD_SSL);
+    int m3 = sceSysmoduleLoadModule(PRISM_MOD_HTTP);
+    logmsg("[sysmodule] net=%x ssl=%x http=%x (0 = OK)\n", m1, m2, m3);
 
     int ssl = sceSslInit(256 * 1024);
     // memId = 0: пул сети нужно создать через sceNet* (пример в samples/net_http SDK).
