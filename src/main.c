@@ -80,10 +80,11 @@ static int testWrite(void) {
 }
 
 static void checkHttpsRange(void) {
-    // Загружаем системные модули сети (имена из SDK).
-    sceSysmoduleLoadModule(ORBIS_SYSMODULE_INTERNAL_NET);
-    sceSysmoduleLoadModule(ORBIS_SYSMODULE_INTERNAL_SSL);
-    sceSysmoduleLoadModule(ORBIS_SYSMODULE_INTERNAL_HTTP);
+    // Внутренние модули сети загружаем через Internal-вызов.
+    int m1 = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
+    int m2 = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL);
+    int m3 = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP);
+    logmsg("[sysmodule] net=%x ssl=%x http=%x\n", m1, m2, m3);
 
     int ssl = sceSslInit(256 * 1024);
     // memId = 0: пул сети нужно создать через sceNet* (пример в samples/net_http SDK).
