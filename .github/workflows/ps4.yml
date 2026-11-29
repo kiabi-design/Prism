@@ -61,25 +61,25 @@ jobs:
           "$LLVM_BIN/clang" --version
           "$LLVM_BIN/ld.lld" --version
 
+      - name: Clone OpenOrbis sample project
+        run: |
+          git clone --depth 1 --branch $OO_TAG \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
+
       - name: Discover packaging tools and resources in SDK
         run: |
           set -o pipefail
           {
             echo "=== bin/linux ==="
             ls -la "$OO_PS4_TOOLCHAIN/bin/linux"
-            echo "=== все исполняемые/утилиты в SDK (pub/pkg/sfo/gp4) ==="
-            find "$OO_PS4_TOOLCHAIN" -iname '*pub*' -o -iname '*pkg*' -o -iname '*sfo*' -o -iname '*gp4*' | sort
+            echo "=== утилиты SDK (pub/pkg/sfo/gp4) ==="
+            find "$OO_PS4_TOOLCHAIN" \( -iname '*pub*' -o -iname '*pkg*' -o -iname '*sfo*' -o -iname '*gp4*' \) | sort
             echo "=== ресурсы: prx, sprx, param.sfo, icon0.png, right.sprx ==="
             find "$OO_PS4_TOOLCHAIN" \( -name '*.prx' -o -name '*.sprx' -o -name 'param.sfo' -o -name 'icon0.png' -o -name 'right.sprx' \) | sort
             echo "=== samples/hello_world (sce_sys, sce_module) ==="
-            find work/oo-src/samples/hello_world -path '*sce_*' | head -n 100 || true
+            find work/oo-src/samples/hello_world -path '*sce_*' | head -n 100
           } | tee tools.txt
         continue-on-error: true
-
-      - name: Clone OpenOrbis sample project
-        run: |
-          git clone --depth 1 --branch $OO_TAG \
-            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
 
       - name: Create project folder (CI builds its own project)
         run: |
@@ -140,7 +140,7 @@ jobs:
         run: |
           mkdir -p out
           cp project/build/eboot.elf project/build/eboot.bin out/ 2>/dev/null || true
-          cp build.log pkg.log sdk-names.txt tools.txt out/ 2>/dev/null || true
+          cp build.log pkg.log tools.txt out/ 2>/dev/null || true
           ls -la out
 
       - uses: actions/upload-artifact@v5
