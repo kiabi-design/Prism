@@ -11,6 +11,7 @@
 #include <orbis/libkernel.h>
 #include <orbis/Http.h>
 #include <orbis/Ssl.h>
+#include <orbis/Sysmodule.h>
 
 // Флаги открытия файла (совпадают с BSD/Linux)
 #define PRISM_O_RDONLY 0x0000
@@ -79,8 +80,11 @@ static int testWrite(void) {
 }
 
 static void checkHttpsRange(void) {
-    // Модули сети не загружаем вручную: их имена в SDK не совпали.
-    // Если sceHttp/sceSsl не заработают, код ошибки будет в логе.
+    // Загружаем системные модули сети (имена из SDK).
+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_INTERNAL_NET);
+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_INTERNAL_SSL);
+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_INTERNAL_HTTP);
+
     int ssl = sceSslInit(256 * 1024);
     // memId = 0: пул сети нужно создать через sceNet* (пример в samples/net_http SDK).
     int http = sceHttpInit(0, ssl, 0);
