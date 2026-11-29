@@ -1,177 +1,212 @@
-// Prism PS4 — диагностика этапа 1.
-// Проверяет: хранилище (флешка или внутренняя память), запись, HTTPS с Range.
-// Лог пишется в <папка>/diag.log, где папка — первая доступная из списка ниже.
+name: Build PS4 diag PKG
 
-#include <stdbool.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', '.github/workflows/ps4.yml']
+  workflow_dispatch:
 
-#include <orbis/libkernel.h>
-#include <orbis/Http.h>
-#include <orbis/Ssl.h>
-#include <orbis/Sysmodule.h>
+permissions:
+  contents: write
 
-// Флаги открытия файла (совпадают с BSD/Linux)
-#define PRISM_O_RDONLY 0x0000
-#define PRISM_O_WRONLY 0x0001
-#define PRISM_O_CREAT  0x0200
-#define PRISM_O_TRUNC  0x0400
+env:
+  OO_TAG: v0.5.4
+  LLVM_VER: 18.1.8
+  TITLE_ID: PRSM00001
+  CONTENT_ID: UP0001-PRSM00001_00-PRISMDIAG0000001
+  APP_TITLE: Prism Diag
 
-// SCE_HTTP_HEADER_OVERWRITE = 1
-#define PRISM_HTTP_HEADER_OVERWRITE 1
+jobs:
+  pkg:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
 
-// Публичная sceSysmoduleLoadModule принимает uint16_t id.
-// Младшие 16 бит внутренних констант ORBIS_SYSMODULE_INTERNAL_* — номер модуля.
-#define PRISM_MOD_NET  ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_NET  & 0xFFFF))
-#define PRISM_MOD_SSL  ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_SSL  & 0xFFFF))
-#define PRISM_MOD_HTTP ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_HTTP & 0xFFFF))
+      - name: Find SDK archive in OpenOrbis release v0.5.4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/$OO_TAG \
+            --jq '.assets[] | "\(.name) \(.browser_download_url)"' | tee sdk-assets.txt
+          URL=$(grep -E '\.(tar\.gz|zip)' sdk-assets.txt | head -n1 | awk '{print $2}')
+          test -n "$URL" || { echo "::error::В релизе $OO_TAG нет архива SDK."; exit 1; }
+          echo "SDK_URL=$URL" >> "$GITHUB_ENV"
 
-#define TEST_URL "https://superpsx.com/XXXXX"   // замените на вашу ссылку (ключ можно заменить на XXX)
+      - name: Download and unpack SDK
+        run: |
+          set -e
+          mkdir -p work/sdk
+          curl -fL "$SDK_URL" -o work/sdk-asset
+          case "$SDK_URL" in
+            *.zip) unzip -q work/sdk-asset -d work/sdk ;;
+            *)     tar -xzf work/sdk-asset -C work/sdk ;;
+          esac
+          INC=$(find work/sdk -type d -path '*/include/orbis' | head -n1)
+          test -n "$INC" || { echo "::error::В архиве нет include/orbis"; exit 1; }
+          ROOT=$(dirname "$(dirname "$INC")")
+          mv "$ROOT" work/ooz
+          chmod -R +x work/ooz/bin 2>/dev/null || true
+          echo "OO_PS4_TOOLCHAIN=$GITHUB_WORKSPACE/work/ooz" >> "$GITHUB_ENV"
 
-// Папки по приоритету: сначала флешка, потом внутренняя память.
-static const char *CANDIDATE_DIRS[] = {
-    "/mnt/usb0/prism",
-    "/mnt/usb1/prism",
-    "/data/prism",
-};
-#define N_DIRS (sizeof(CANDIDATE_DIRS) / sizeof(CANDIDATE_DIRS[0]))
+      - name: Install LLVM 18.1.8 (Clang and LLD)
+        run: |
+          set -e
+          # LLVM 18.1.8 собран для Ubuntu 18.04 и нуждается в libtinfo.so.5
+          sudo apt-get update
+          sudo apt-get install -y libtinfo5
+          URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/clang+llvm-${LLVM_VER}-x86_64-linux-gnu-ubuntu-18.04.tar.xz"
+          curl -fL "$URL" -o work/llvm.tar.xz
+          mkdir -p work/llvm
+          tar -xJf work/llvm.tar.xz -C work/llvm --strip-components=1
+          LLVM_BIN="$GITHUB_WORKSPACE/work/llvm/bin"
+          echo "LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
+          "$LLVM_BIN/clang" --version
+          "$LLVM_BIN/ld.lld" --version
 
-static char g_dir[128] = "";
-static char g_logPath[160] = "";
-static char g_testPath[160] = "";
-static int logfd = -1;
+      - name: Clone OpenOrbis sample project
+        run: |
+          git clone --depth 1 --branch $OO_TAG \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
 
-static void logmsg(const char *fmt, ...) {
-    char buf[512];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    printf("%s", buf);
-    if (logfd >= 0) {
-        sceKernelWrite(logfd, buf, strlen(buf));
-    }
-}
+      - name: Create project folder (CI builds its own project)
+        run: |
+          set -e
+          rm -rf project
+          mkdir -p project/src
+          test -n "$(ls src/*.c 2>/dev/null)" || { echo "::error::Нет src/*.c"; exit 1; }
+          cp src/*.c project/src/
+          cat > project/build.sh << 'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          OO="$OO_PS4_TOOLCHAIN"
+          TOOLS="$OO/bin/linux"
+          mkdir -p build
+          echo "=== компиляция ==="
+          "$LLVM_BIN/clang" -target x86_64-scei-ps4 -fPIC -fno-builtin \
+            -ffunction-sections -fdata-sections -O2 -Wall \
+            -isystem "$OO/include" -c src/main.c -o build/main.o
+          echo "=== проверка библиотек ==="
+          for lib in libSceSysmodule.so libSceHttp.so libSceSsl.so libkernel.so; do
+            if [ ! -f "$OO/lib/$lib" ]; then
+              echo "::error::Нет $OO/lib/$lib. Список lib:"
+              ls "$OO/lib" | head -n 200
+              exit 1
+            fi
+          done
+          echo "=== линковка (только нужные библиотеки) ==="
+          "$LLVM_BIN/ld.lld" build/main.o -o build/eboot.elf -m elf_x86_64 -pie \
+            --script "$OO/link.x" --eh-frame-hdr -L"$OO/lib" \
+            "$OO/lib/crt1.o" -lSceSysmodule -lSceHttp -lSceSsl -lkernel -lc -lc++
+          echo "=== NEEDED в ELF ==="
+          "$LLVM_BIN/llvm-readelf" -d build/eboot.elf | grep NEEDED || true
+          echo "=== create-fself -> eboot.bin ==="
+          "$TOOLS/create-fself" -in build/eboot.elf -out build/eboot.oelf \
+            -eboot build/eboot.bin -ptype fake
+          ls -la build
+          EOF
+          chmod +x project/build.sh
 
-// Выбирает первую папку, куда можно записать файл.
-static bool pickDir(void) {
-    for (size_t i = 0; i < N_DIRS; i++) {
-        sceKernelMkdir(CANDIDATE_DIRS[i], 0777);
-        char probe[200];
-        snprintf(probe, sizeof(probe), "%s/.probe", CANDIDATE_DIRS[i]);
-        int fd = sceKernelOpen(probe, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
-        if (fd >= 0) {
-            sceKernelWrite(fd, "ok", 2);
-            sceKernelClose(fd);
-            strncpy(g_dir, CANDIDATE_DIRS[i], sizeof(g_dir) - 1);
-            return true;
-        }
-    }
-    return false;
-}
+      - name: Build ELF and eboot.bin
+        shell: bash
+        working-directory: project
+        run: |
+          set -o pipefail
+          ./build.sh 2>&1 | tee ../build.log
 
-static void openLog(void) {
-    if (!pickDir()) {
-        printf("[dir] нет доступной папки (ни флешка, ни /data)\n");
-        return;
-    }
-    snprintf(g_logPath, sizeof(g_logPath), "%s/diag.log", g_dir);
-    snprintf(g_testPath, sizeof(g_testPath), "%s/write_test.bin", g_dir);
-    logfd = sceKernelOpen(g_logPath, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
-    logmsg("[dir] папка логов: %s (лог открыт: %s)\n", g_dir, logfd >= 0 ? "да" : "нет");
-}
+      - name: Stage PKG resources from SDK samples
+        run: |
+          set -e
+          S="$OO_PS4_TOOLCHAIN/samples"
+          rm -rf pkg && mkdir -p pkg/sce_sys/about pkg/sce_module
+          cp project/build/eboot.bin pkg/eboot.bin
+          cp "$S/keyboard/sce_sys/param.sfo" pkg/sce_sys/param.sfo
+          cp "$S/hello_world/sce_sys/icon0.png" pkg/sce_sys/icon0.png
+          cp "$S/hello_world/sce_sys/about/right.sprx" pkg/sce_sys/about/right.sprx
+          cp "$S/hello_world/sce_module/libc.prx" pkg/sce_module/libc.prx
+          cp "$S/hello_world/sce_module/libSceFios2.prx" pkg/sce_module/libSceFios2.prx
 
-static void checkStorage(void) {
-    const char *paths[] = {"/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3", "/data"};
-    for (int i = 0; i < 5; i++) {
-        int fd = sceKernelOpen(paths[i], PRISM_O_RDONLY, 0);
-        logmsg("[storage] %s: %s\n", paths[i], fd >= 0 ? "есть" : "нет");
-        if (fd >= 0) sceKernelClose(fd);
-    }
-}
+      - name: Set title ID and title in param.sfo
+        shell: bash
+        run: |
+          set -o pipefail
+          TOOL="$OO_PS4_TOOLCHAIN/bin/linux/PkgTool.Core"
+          SFO=pkg/sce_sys/param.sfo
+          echo "=== до ==="
+          "$TOOL" sfo_listentries "$SFO" | tee sfo.log
+          "$TOOL" sfo_setentry --value "$APP_TITLE" "$SFO" TITLE 2>&1 | tee -a sfo.log
+          "$TOOL" sfo_setentry --value "$TITLE_ID" "$SFO" TITLE_ID 2>&1 | tee -a sfo.log
+          "$TOOL" sfo_setentry --value "$CONTENT_ID" "$SFO" CONTENT_ID 2>&1 | tee -a sfo.log
+          echo "=== после ==="
+          "$TOOL" sfo_listentries "$SFO" | tee -a sfo.log
 
-static int testWrite(void) {
-    if (g_testPath[0] == '\0') {
-        logmsg("[write] пропущено: нет папки\n");
-        return -1;
-    }
-    const char data[16] = "PRISM-WRITE-OK!";
-    char back[16] = {0};
-    int fd = sceKernelOpen(g_testPath, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
-    if (fd < 0) {
-        logmsg("[write] файл не открылся для записи\n");
-        return -1;
-    }
-    sceKernelWrite(fd, data, 16);
-    sceKernelClose(fd);
+      - name: Write pkg.gp4 project
+        run: |
+          set -e
+          cat > pkg/pkg.gp4 << EOF
+          <?xml version="1.0"?>
+          <psproject xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" fmt="gp4" version="1000">
+          	<volume>
+          		<volume_type>pkg_ps4_app</volume_type>
+          		<volume_id>PS4VOLUME</volume_id>
+          		<volume_ts>2025-11-29 15:00:00</volume_ts>
+          		<package content_id="$CONTENT_ID" passcode="00000000000000000000000000000000"
+          			storage_type="digital50" app_type="full" />
+          		<chunk_info chunk_count="1" scenario_count="1">
+          			<chunks>
+          				<chunk id="0" layer_no="0" label="Chunk #0" />
+          			</chunks>
+          			<scenarios default_id="0">
+          				<scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario>
+          			</scenarios>
+          		</chunk_info>
+          	</volume>
+          	<files img_no="0">
+          		<file targ_path="eboot.bin" orig_path="eboot.bin" />
+          		<file targ_path="sce_sys/param.sfo" orig_path="sce_sys/param.sfo" />
+          		<file targ_path="sce_sys/icon0.png" orig_path="sce_sys/icon0.png" />
+          		<file targ_path="sce_sys/about/right.sprx" orig_path="sce_sys/about/right.sprx" />
+          		<file targ_path="sce_module/libc.prx" orig_path="sce_module/libc.prx" />
+          		<file targ_path="sce_module/libSceFios2.prx" orig_path="sce_module/libSceFios2.prx" />
+          	</files>
+          	<rootdir>
+          		<dir targ_name="sce_sys">
+          			<dir targ_name="about" />
+          		</dir>
+          		<dir targ_name="sce_module" />
+          	</rootdir>
+          </psproject>
+          EOF
 
-    fd = sceKernelOpen(g_testPath, PRISM_O_RDONLY, 0);
-    if (fd < 0) {
-        logmsg("[write] файл не открылся для чтения\n");
-        return -1;
-    }
-    sceKernelRead(fd, back, 16);
-    sceKernelClose(fd);
+      - name: Build PKG
+        shell: bash
+        run: |
+          set -o pipefail
+          TOOL="$OO_PS4_TOOLCHAIN/bin/linux/PkgTool.Core"
+          mkdir -p pkg-out
+          "$TOOL" pkg_build pkg/pkg.gp4 pkg-out 2>&1 | tee pkg-build.log
+          "$TOOL" pkg_validate --verbose pkg-out/*.pkg 2>&1 | tee -a pkg-build.log || true
+          ls -la pkg-out
+          test -n "$(ls pkg-out/*.pkg 2>/dev/null)" \
+            || { echo "::error::PKG не создан. См. pkg-build.log"; exit 1; }
 
-    bool ok = memcmp(data, back, 16) == 0;
-    logmsg("[write] запись/чтение: %s\n", ok ? "OK" : "ОШИБКА");
-    return ok ? 0 : -1;
-}
+      - name: Rename PKG
+        run: |
+          set -e
+          mkdir -p out
+          cp pkg-out/*.pkg out/prism-diag.pkg
 
-static void checkHttpsRange(void) {
-    int m1 = sceSysmoduleLoadModule(PRISM_MOD_NET);
-    int m2 = sceSysmoduleLoadModule(PRISM_MOD_SSL);
-    int m3 = sceSysmoduleLoadModule(PRISM_MOD_HTTP);
-    logmsg("[sysmodule] net=%x ssl=%x http=%x (0 = OK)\n", m1, m2, m3);
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out
+          cp project/build/eboot.elf out/ 2>/dev/null || true
+          cp build.log sfo.log pkg-build.log out/ 2>/dev/null || true
+          ls -la out
 
-    int ssl = sceSslInit(256 * 1024);
-    // memId = 0: пул сети нужно создать через sceNet* (пример в samples/net_http SDK).
-    int http = sceHttpInit(0, ssl, 0);
-    logmsg("[http] ssl=%x http=%x\n", ssl, http);
-    if (ssl < 0 || http < 0) {
-        logmsg("[http] инициализация не удалась\n");
-        return;
-    }
-
-    int tpl = sceHttpCreateTemplate(http, "PrismPS4/0.1", ORBIS_HTTP_VERSION_1_1, 1);
-    int conn = sceHttpCreateConnectionWithURL(tpl, TEST_URL, true);
-    int req = sceHttpCreateRequestWithURL(conn, ORBIS_METHOD_GET, TEST_URL, 0);
-    if (req < 0) {
-        logmsg("[http] запрос не создан: %x\n", req);
-        return;
-    }
-
-    sceHttpAddRequestHeader(req, "Range", "bytes=0-15", PRISM_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(req, "Accept-Encoding", "identity", PRISM_HTTP_HEADER_OVERWRITE);
-
-    int r = sceHttpSendRequest(req, NULL, 0);
-    if (r < 0) {
-        logmsg("[http] отправка не удалась: %x\n", r);
-        return;
-    }
-
-    int code = 0;
-    sceHttpGetStatusCode(req, &code);
-    logmsg("[http] статус: %d\n", code);
-    logmsg("[http] Range: %s\n", code == 206 ? "ПОДДЕРЖИВАЕТСЯ" : "НЕ подтверждён");
-
-    sceHttpDeleteRequest(req);
-    sceHttpDeleteConnection(conn);
-    sceHttpDeleteTemplate(tpl);
-    sceHttpTerm(http);
-    sceSslTerm(ssl);
-}
-
-int main(void) {
-    openLog();
-    logmsg("=== Prism PS4 diag ===\n");
-    checkStorage();
-    testWrite();
-    checkHttpsRange();
-    logmsg("=== конец ===\n");
-    sceKernelSleep(60);
-    if (logfd >= 0) sceKernelClose(logfd);
-    return 0;
-}
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: prism-diag-pkg
+          path: out/
+          if-no-files-found: warn
