@@ -1,6 +1,6 @@
 // Prism PS4 — диагностика этапа 1.
-// Проверяет: хранилище, запись, HTTPS с Range.
-// Лог буферизуется в памяти и пишется в первую доступную папку.
+// Проверяет: хранилище, запись, сеть, HTTPS с Range.
+// Лог пишется в /data/prism/diag.log.
 
 #include <stdbool.h>
 #include <stdarg.h>
@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include <orbis/libkernel.h>
+#include <orbis/Net.h>
 #include <orbis/Http.h>
 #include <orbis/Ssl.h>
 #include <orbis/Sysmodule.h>
@@ -25,11 +26,12 @@
 #define PRISM_MOD_SSL  ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_SSL  & 0xFFFF))
 #define PRISM_MOD_HTTP ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_HTTP & 0xFFFF))
 
+#define PRISM_NET_POOL_SIZE 0x20000
+
 #define TEST_URL "https://superpsx.com/XXXXX"   // замените на вашу ссылку (ключ можно заменить на XXX)
 
-// Папки по приоритету. /user/data доступна homebrew-приложениям, /data может быть закрыта.
+// /data/prism работает (проверено логом), остальные — запасные.
 static const char *CANDIDATE_DIRS[] = {
-    "/user/data/prism",
     "/data/prism",
     "/mnt/usb0/prism",
     "/mnt/usb1/prism",
@@ -37,11 +39,9 @@ static const char *CANDIDATE_DIRS[] = {
 #define N_DIRS (sizeof(CANDIDATE_DIRS) / sizeof(CANDIDATE_DIRS[0]))
 
 static char g_dir[128] = "";
-static char g_logPath[160] = "";
 static char g_testPath[160] = "";
 static int logfd = -1;
 
-// Сообщения до открытия файла копятся здесь и затем пишутся в файл.
 static char pending[8192];
 static size_t pendingLen = 0;
 
@@ -61,16 +61,13 @@ static void logmsg(const char *fmt, ...) {
     }
 }
 
-// Пытается открыть папку и записать пробный файл. Возвращает true при успехе.
 static bool tryDir(const char *dir) {
     int mk = sceKernelMkdir(dir, 0777);
     char probe[200];
     snprintf(probe, sizeof(probe), "%s/.probe", dir);
     int fd = sceKernelOpen(probe, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
     logmsg("[dir] %s: mkdir=%x open=%x\n", dir, mk, fd);
-    if (fd < 0) {
-        return false;
-    }
+    if (fd < 0) return false;
     sceKernelWrite(fd, "ok", 2);
     sceKernelClose(fd);
     strncpy(g_dir, dir, sizeof(g_dir) - 1);
@@ -86,9 +83,10 @@ static void openLog(void) {
         printf("[dir] нет доступной папки\n");
         return;
     }
-    snprintf(g_logPath, sizeof(g_logPath), "%s/diag.log", g_dir);
+    char logPath[200];
+    snprintf(logPath, sizeof(logPath), "%s/diag.log", g_dir);
     snprintf(g_testPath, sizeof(g_testPath), "%s/write_test.bin", g_dir);
-    logfd = sceKernelOpen(g_logPath, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
+    logfd = sceKernelOpen(logPath, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
     if (logfd >= 0 && pendingLen > 0) {
         sceKernelWrite(logfd, pending, pendingLen);
         pendingLen = 0;
@@ -97,8 +95,8 @@ static void openLog(void) {
 }
 
 static void checkStorage(void) {
-    const char *paths[] = {"/user", "/data", "/mnt/usb0", "/mnt/usb1", "/app0"};
-    for (int i = 0; i < 5; i++) {
+    const char *paths[] = {"/data", "/mnt/usb0", "/mnt/usb1", "/app0"};
+    for (int i = 0; i < 4; i++) {
         int fd = sceKernelOpen(paths[i], PRISM_O_RDONLY, 0);
         logmsg("[storage] %s: %s (%x)\n", paths[i], fd >= 0 ? "есть" : "нет", fd);
         if (fd >= 0) sceKernelClose(fd);
@@ -139,12 +137,21 @@ static void checkHttpsRange(void) {
     int m3 = sceSysmoduleLoadModule(PRISM_MOD_HTTP);
     logmsg("[sysmodule] net=%x ssl=%x http=%x (0 = OK)\n", m1, m2, m3);
 
+    int netInit = sceNetInit();
+    int pool = sceNetPoolCreate("prism", PRISM_NET_POOL_SIZE, 0);
+    logmsg("[net] init=%x pool=%x\n", netInit, pool);
+    if (pool < 0) {
+        logmsg("[net] пул не создан, HTTP невозможен\n");
+        return;
+    }
+
     int ssl = sceSslInit(256 * 1024);
-    // memId = 0: пул сети нужно создать через sceNet* (пример в samples/net_http SDK).
-    int http = sceHttpInit(0, ssl, 0);
+    int http = sceHttpInit(pool, ssl, PRISM_NET_POOL_SIZE);
     logmsg("[http] ssl=%x http=%x\n", ssl, http);
     if (ssl < 0 || http < 0) {
         logmsg("[http] инициализация не удалась\n");
+        sceNetPoolDestroy(pool);
+        sceNetTerm();
         return;
     }
 
@@ -175,6 +182,8 @@ static void checkHttpsRange(void) {
     sceHttpDeleteTemplate(tpl);
     sceHttpTerm(http);
     sceSslTerm(ssl);
+    sceNetPoolDestroy(pool);
+    sceNetTerm();
 }
 
 int main(void) {
