@@ -90,26 +90,21 @@ jobs:
           "$LLVM_BIN/clang" -target x86_64-scei-ps4 -fPIC -fno-builtin \
             -ffunction-sections -fdata-sections -O2 -Wall \
             -isystem "$OO/include" -c src/main.c -o build/main.o
-          echo "=== содержимое lib SDK ==="
-          find "$OO/lib" -maxdepth 3 | sort | head -n 300
-          mapfile -t SDKLIBS < <(find "$OO/lib" \( -name '*.a' -o -name '*.so' \) | sort)
-          echo "=== найдено библиотек: ${#SDKLIBS[@]} ==="
-          printf '%s\n' "${SDKLIBS[@]}"
-          if [ "${#SDKLIBS[@]}" -eq 0 ]; then
-            echo "::error::В lib SDK нет .a/.so. Список выше."
-            exit 1
-          fi
-          echo "=== линковка ==="
+          echo "=== линковка (только нужные библиотеки) ==="
           "$LLVM_BIN/ld.lld" build/main.o -o build/eboot.elf -m elf_x86_64 -pie \
             --script "$OO/link.x" --eh-frame-hdr -L"$OO/lib" \
-            --start-group "${SDKLIBS[@]}" -lc -lkernel -lc++ --end-group \
-            "$OO/lib/crt1.o"
-          echo "=== инструменты SDK ==="
-          ls "$TOOLS"
+            "$OO/lib/crt1.o" -lSceHttp -lSceSsl -lkernel -lc -lc++
+          echo "=== NEEDED в ELF ==="
+          readoelf -d build/eboot.elf 2>/dev/null | grep NEEDED || \
+            "$LLVM_BIN/llvm-readelf" -d build/eboot.elf | grep NEEDED || true
+          echo "=== create-fself -> eboot.bin ==="
+          "$TOOLS/create-fself" -in build/eboot.elf -out build/eboot.oelf \
+            -eboot build/eboot.bin -ptype fake
+          ls -la build
           EOF
           chmod +x project/build.sh
 
-      - name: Build ELF
+      - name: Build ELF and eboot.bin
         shell: bash
         working-directory: project
         run: |
@@ -129,7 +124,7 @@ jobs:
         if: always()
         run: |
           mkdir -p out
-          cp project/build/eboot.elf out/ 2>/dev/null || true
+          cp project/build/eboot.elf project/build/eboot.bin out/ 2>/dev/null || true
           cp build.log pkg.log sdk-names.txt out/ 2>/dev/null || true
           ls -la out
 
