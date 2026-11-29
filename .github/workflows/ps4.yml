@@ -56,20 +56,24 @@ jobs:
           curl -fL "$URL" -o work/llvm.tar.xz
           mkdir -p work/llvm
           tar -xJf work/llvm.tar.xz -C work/llvm --strip-components=1
-          echo "$GITHUB_WORKSPACE/work/llvm/bin" >> "$GITHUB_PATH"
-          clang --version
-          ld.lld --version
+          LLVM_BIN="$GITHUB_WORKSPACE/work/llvm/bin"
+          echo "LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
+          # Проверяем по полному пути: PATH из GITHUB_PATH в этом же шаге ещё не работает
+          "$LLVM_BIN/clang" --version
+          "$LLVM_BIN/ld.lld" --version
+
+      - name: Clone OpenOrbis sample project
+        run: |
+          git clone --depth 1 --branch $OO_TAG \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
 
       - name: Create project folder (CI builds its own project)
         run: |
           set -e
           rm -rf project
-          mkdir -p project/src project/sce_sys
-          # Исходный код берём из корня репозитория: src/main.c
+          mkdir -p project/src
           test -n "$(ls src/*.c 2>/dev/null)" || { echo "::error::Нет src/*.c"; exit 1; }
           cp src/*.c project/src/
-          # Иконка из SDK-шаблона, если есть
-          ICON=$(find work/oo-src 2>/dev/null | head -n0) || true
           cat > project/build.sh << 'EOF'
           #!/bin/bash
           set -euo pipefail
@@ -77,15 +81,13 @@ jobs:
           TOOLS="$OO/bin/linux"
           mkdir -p build
           echo "=== компиляция ==="
-          clang -target x86_64-scei-ps4 -fPIC -fno-builtin \
+          "$LLVM_BIN/clang" -target x86_64-scei-ps4 -fPIC -fno-builtin \
             -ffunction-sections -fdata-sections -O2 -Wall \
             -isystem "$OO/include" -c src/main.c -o build/main.o
           echo "=== линковка ==="
-          ld.lld build/main.o -o build/eboot.elf -m elf_x86_64 -pie \
+          "$LLVM_BIN/ld.lld" build/main.o -o build/eboot.elf -m elf_x86_64 -pie \
             --script "$OO/link.x" --eh-frame-hdr -L"$OO/lib" \
             -lc -lkernel -lc++ "$OO/lib/crt1.o"
-          echo "=== справка create-fself ==="
-          "$TOOLS/create-fself" --help || true
           echo "=== инструменты SDK ==="
           ls "$TOOLS"
           EOF
@@ -95,17 +97,14 @@ jobs:
         working-directory: project
         run: ./build.sh 2>&1 | tee ../build.log
 
-      - name: Try to package PKG (справка инструментов в логе)
+      - name: Show PKG tool help (для следующего шага)
         continue-on-error: true
-        working-directory: project
         run: |
           TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
-          echo "=== create-gp4 help ==="
-          "$TOOLS/create-gp4" --help 2>&1 | tee -a ../pkg.log || true
-          echo "=== справка по файлам SDK ==="
-          ls -la "$OO_PS4_TOOLCHAIN/bin/linux" | tee -a ../pkg.log
-          echo "PKG пока не собирается: нужны флаги create-gp4 и инструмента упаковки"
-          exit 1
+          echo "=== create-gp4 --help ===" | tee pkg.log
+          "$TOOLS/create-gp4" --help 2>&1 | tee -a pkg.log || true
+          echo "=== create-fself --help ===" | tee -a pkg.log
+          "$TOOLS/create-fself" --help 2>&1 | tee -a pkg.log || true
 
       - name: Collect artifacts
         if: always()
@@ -113,6 +112,7 @@ jobs:
           mkdir -p out
           cp project/build/eboot.elf out/ 2>/dev/null || true
           cp build.log pkg.log out/ 2>/dev/null || true
+          ls -la out
 
       - uses: actions/upload-artifact@v5
         if: always()
