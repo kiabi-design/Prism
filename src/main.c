@@ -13,6 +13,15 @@
 #include <orbis/Ssl.h>
 #include <orbis/Sysmodule.h>
 
+// Флаги открытия файла (совпадают с BSD/Linux)
+#define PRISM_O_RDONLY 0x0000
+#define PRISM_O_WRONLY 0x0001
+#define PRISM_O_CREAT  0x0200
+#define PRISM_O_TRUNC  0x0400
+
+// SCE_HTTP_HEADER_OVERWRITE = 1
+#define PRISM_HTTP_HEADER_OVERWRITE 1
+
 #define TEST_URL  "https://superpsx.com/XXXXX"   // замените на вашу ссылку (ключ можно заменить на XXX)
 #define LOG_DIR   "/mnt/usb0/prism"
 #define LOG_FILE  LOG_DIR "/diag.log"
@@ -34,15 +43,13 @@ static void logmsg(const char *fmt, ...) {
 
 static void openLog(void) {
     sceKernelMkdir(LOG_DIR, 0777);
-    logfd = sceKernelOpen(LOG_FILE,
-                          ORBIS_KERNEL_O_WRONLY | ORBIS_KERNEL_O_CREAT | ORBIS_KERNEL_O_TRUNC,
-                          0777);
+    logfd = sceKernelOpen(LOG_FILE, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
 }
 
 static void checkStorage(void) {
     const char *paths[] = {"/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3", "/data"};
     for (int i = 0; i < 5; i++) {
-        int fd = sceKernelOpen(paths[i], ORBIS_KERNEL_O_RDONLY, 0);
+        int fd = sceKernelOpen(paths[i], PRISM_O_RDONLY, 0);
         logmsg("[storage] %s: %s\n", paths[i], fd >= 0 ? "есть" : "нет");
         if (fd >= 0) sceKernelClose(fd);
     }
@@ -51,9 +58,7 @@ static void checkStorage(void) {
 static int testWrite(void) {
     const char data[16] = "PRISM-WRITE-OK!";
     char back[16] = {0};
-    int fd = sceKernelOpen(TEST_FILE,
-                           ORBIS_KERNEL_O_WRONLY | ORBIS_KERNEL_O_CREAT | ORBIS_KERNEL_O_TRUNC,
-                           0777);
+    int fd = sceKernelOpen(TEST_FILE, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
     if (fd < 0) {
         logmsg("[write] файл не открылся для записи\n");
         return -1;
@@ -61,7 +66,7 @@ static int testWrite(void) {
     sceKernelWrite(fd, data, 16);
     sceKernelClose(fd);
 
-    fd = sceKernelOpen(TEST_FILE, ORBIS_KERNEL_O_RDONLY, 0);
+    fd = sceKernelOpen(TEST_FILE, PRISM_O_RDONLY, 0);
     if (fd < 0) {
         logmsg("[write] файл не открылся для чтения\n");
         return -1;
@@ -75,8 +80,7 @@ static int testWrite(void) {
 }
 
 static void checkHttpsRange(void) {
-    sceSysmoduleLoadModule(ORBIS_SYSMODULE_HTTP);
-    sceSysmoduleLoadModule(ORBIS_SYSMODULE_SSL);
+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_NET);
 
     int ssl = sceSslInit(256 * 1024);
     // memId = 0: пул сети нужно создать через sceNet* (пример в samples/net_http SDK).
@@ -89,14 +93,14 @@ static void checkHttpsRange(void) {
 
     int tpl = sceHttpCreateTemplate(http, "PrismPS4/0.1", ORBIS_HTTP_VERSION_1_1, 1);
     int conn = sceHttpCreateConnectionWithURL(tpl, TEST_URL, true);
-    int req = sceHttpCreateRequestWithURL(conn, ORBIS_HTTP_METHOD_GET, TEST_URL, 0);
+    int req = sceHttpCreateRequestWithURL(conn, ORBIS_METHOD_GET, TEST_URL, 0);
     if (req < 0) {
         logmsg("[http] запрос не создан: %x\n", req);
         return;
     }
 
-    sceHttpAddRequestHeader(req, "Range", "bytes=0-15", ORBIS_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(req, "Accept-Encoding", "identity", ORBIS_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "Range", "bytes=0-15", PRISM_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "Accept-Encoding", "identity", PRISM_HTTP_HEADER_OVERWRITE);
 
     int r = sceHttpSendRequest(req, NULL, 0);
     if (r < 0) {
