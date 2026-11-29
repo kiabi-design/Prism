@@ -67,7 +67,6 @@ jobs:
           grep -rhoE 'ORBIS_(SYSMODULE|KERNEL|HTTP|METHOD|SSL)[A-Z0-9_]*' \
             "$OO_PS4_TOOLCHAIN/include" | sort -u > sdk-names.txt || true
           wc -l sdk-names.txt
-          head -n 300 sdk-names.txt
 
       - name: Clone OpenOrbis sample project
         run: |
@@ -91,18 +90,20 @@ jobs:
           "$LLVM_BIN/clang" -target x86_64-scei-ps4 -fPIC -fno-builtin \
             -ffunction-sections -fdata-sections -O2 -Wall \
             -isystem "$OO/include" -c src/main.c -o build/main.o
-          echo "=== библиотеки SDK ==="
-          LIBS=""
-          for f in "$OO"/lib/libSce*.a; do
-            [ -f "$f" ] || continue
-            n=$(basename "$f" .a)
-            LIBS="$LIBS -l${n#lib}"
-          done
-          echo "$LIBS"
+          echo "=== содержимое lib SDK ==="
+          find "$OO/lib" -maxdepth 3 | sort | head -n 300
+          mapfile -t SDKLIBS < <(find "$OO/lib" \( -name '*.a' -o -name '*.so' \) | sort)
+          echo "=== найдено библиотек: ${#SDKLIBS[@]} ==="
+          printf '%s\n' "${SDKLIBS[@]}"
+          if [ "${#SDKLIBS[@]}" -eq 0 ]; then
+            echo "::error::В lib SDK нет .a/.so. Список выше."
+            exit 1
+          fi
           echo "=== линковка ==="
           "$LLVM_BIN/ld.lld" build/main.o -o build/eboot.elf -m elf_x86_64 -pie \
             --script "$OO/link.x" --eh-frame-hdr -L"$OO/lib" \
-            -lc -lkernel -lc++ $LIBS "$OO/lib/crt1.o"
+            --start-group "${SDKLIBS[@]}" -lc -lkernel -lc++ --end-group \
+            "$OO/lib/crt1.o"
           echo "=== инструменты SDK ==="
           ls "$TOOLS"
           EOF
