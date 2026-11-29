@@ -19,14 +19,19 @@ jobs:
         run: |
           git clone --depth 1 --recursive \
             https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git ooz/src
-          echo "--- Dockerfile:"
           ls -la ooz/src/Dockerfile
-          echo "--- шаблон hello_world:"
           ls -la ooz/src/samples/hello_world
 
       - name: Build toolchain image from repo Dockerfile
+        shell: bash
         run: |
+          set -o pipefail
           docker build --progress=plain -t openorbis ooz/src 2>&1 | tee docker-build.log
+          if ! docker image inspect openorbis >/dev/null 2>&1; then
+            echo "::error::Образ openorbis не собран. Конец лога сборки:"
+            tail -n 150 docker-build.log
+            exit 1
+          fi
 
       - name: Check toolchain inside image
         run: |
@@ -43,17 +48,16 @@ jobs:
           test -d build/src || { echo "::error::В шаблоне нет папки src"; exit 1; }
           rm -f build/src/*.c
           cp ps4/src/*.c build/src/
-          echo "--- проект:"
           ls -R build | head -n 80
 
       - name: Build PKG inside container
+        shell: bash
         run: |
+          set -o pipefail
           docker run --rm -v "$GITHUB_WORKSPACE/build:/project" -w /project openorbis \
             bash -c 'make' 2>&1 | tee build.log
-          echo "--- результат:"
-          find build -name '*.pkg' -print
           test -n "$(find build -name '*.pkg' -print -quit)" \
-            || { echo "::error::PKG не создан. Смотрите build.log в артефактах."; exit 1; }
+            || { echo "::error::PKG не создан. Смотрите build.log в артефактах."; tail -n 100 build.log; exit 1; }
 
       - name: Collect PKG
         run: |
