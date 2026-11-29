@@ -65,7 +65,8 @@ jobs:
                 clang-12 lld-12 llvm-12 libicu66 libssl1.1 && \
               rm -rf /var/lib/apt/lists/* && \
               ln -sf /usr/bin/clang-12 /usr/local/bin/clang && \
-              ln -sf /usr/bin/clang-12 /usr/local/bin/clang++
+              ln -sf /usr/bin/clang-12 /usr/local/bin/clang++ && \
+              ln -sf /usr/bin/ld.lld-12 /usr/local/bin/ld.lld
           COPY sdk-root /opt/ooz
           RUN chmod -R a+rx /opt/ooz/bin 2>/dev/null || true
           ENV OO_PS4_TOOLCHAIN=/opt/ooz
