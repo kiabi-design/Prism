@@ -12,6 +12,9 @@ permissions:
 env:
   OO_TAG: v0.5.4
   LLVM_VER: 18.1.8
+  TITLE_ID: PRSM00001
+  CONTENT_ID: UP0001-PRSM00001_00-PRISMDIAG0000001
+  APP_TITLE: Prism Diag
 
 jobs:
   pkg:
@@ -117,40 +120,94 @@ jobs:
           S="$OO_PS4_TOOLCHAIN/samples"
           rm -rf pkg && mkdir -p pkg/sce_sys/about pkg/sce_module
           cp project/build/eboot.bin pkg/eboot.bin
-          # Шаблон param.sfo из образца клавиатуры (потом заменим title id)
           cp "$S/keyboard/sce_sys/param.sfo" pkg/sce_sys/param.sfo
           cp "$S/hello_world/sce_sys/icon0.png" pkg/sce_sys/icon0.png
           cp "$S/hello_world/sce_sys/about/right.sprx" pkg/sce_sys/about/right.sprx
           cp "$S/hello_world/sce_module/libc.prx" pkg/sce_module/libc.prx
           cp "$S/hello_world/sce_module/libSceFios2.prx" pkg/sce_module/libSceFios2.prx
-          find pkg | sort
 
-      - name: Show PKG tool help and gp4 template (для следующего шага)
-        continue-on-error: true
+      - name: Set title ID and title in param.sfo
+        shell: bash
         run: |
           set -o pipefail
-          TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
-          {
-            echo "=== PkgTool.Core --help ==="
-            "$TOOLS/PkgTool.Core" --help 2>&1 || true
-            echo "=== create-gp4 --help ==="
-            "$TOOLS/create-gp4" --help 2>&1 || true
-            echo "=== шаблон pkg.gp4 из samples/threading ==="
-            cat "$OO_PS4_TOOLCHAIN/samples/threading/pkg.gp4" 2>/dev/null || cat work/oo-src/samples/threading/pkg.gp4 || true
-          } | tee pkg-help.log
+          TOOL="$OO_PS4_TOOLCHAIN/bin/linux/PkgTool.Core"
+          SFO=pkg/sce_sys/param.sfo
+          echo "=== до ==="
+          "$TOOL" sfo_listentries "$SFO" | tee sfo.log
+          "$TOOL" sfo_setentry --value "$APP_TITLE" "$SFO" TITLE 2>&1 | tee -a sfo.log
+          "$TOOL" sfo_setentry --value "$TITLE_ID" "$SFO" TITLE_ID 2>&1 | tee -a sfo.log
+          "$TOOL" sfo_setentry --value "$CONTENT_ID" "$SFO" CONTENT_ID 2>&1 | tee -a sfo.log
+          echo "=== после ==="
+          "$TOOL" sfo_listentries "$SFO" | tee -a sfo.log
+
+      - name: Write pkg.gp4 project
+        run: |
+          set -e
+          cat > pkg/pkg.gp4 << EOF
+          <?xml version="1.0"?>
+          <psproject xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" fmt="gp4" version="1000">
+          	<volume>
+          		<volume_type>pkg_ps4_app</volume_type>
+          		<volume_id>PS4VOLUME</volume_id>
+          		<volume_ts>2025-11-29 15:00:00</volume_ts>
+          		<package content_id="$CONTENT_ID" passcode="00000000000000000000000000000000"
+          			storage_type="digital50" app_type="full" />
+          		<chunk_info chunk_count="1" scenario_count="1">
+          			<chunks>
+          				<chunk id="0" layer_no="0" label="Chunk #0" />
+          			</chunks>
+          			<scenarios default_id="0">
+          				<scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario>
+          			</scenarios>
+          		</chunk_info>
+          	</volume>
+          	<files img_no="0">
+          		<file targ_path="eboot.bin" orig_path="eboot.bin" />
+          		<file targ_path="sce_sys/param.sfo" orig_path="sce_sys/param.sfo" />
+          		<file targ_path="sce_sys/icon0.png" orig_path="sce_sys/icon0.png" />
+          		<file targ_path="sce_sys/about/right.sprx" orig_path="sce_sys/about/right.sprx" />
+          		<file targ_path="sce_module/libc.prx" orig_path="sce_module/libc.prx" />
+          		<file targ_path="sce_module/libSceFios2.prx" orig_path="sce_module/libSceFios2.prx" />
+          	</files>
+          	<rootdir>
+          		<dir targ_name="sce_sys">
+          			<dir targ_name="about" />
+          		</dir>
+          		<dir targ_name="sce_module" />
+          	</rootdir>
+          </psproject>
+          EOF
+          cat pkg/pkg.gp4
+
+      - name: Build PKG
+        shell: bash
+        run: |
+          set -o pipefail
+          TOOL="$OO_PS4_TOOLCHAIN/bin/linux/PkgTool.Core"
+          mkdir -p pkg-out
+          "$TOOL" pkg_build pkg/pkg.gp4 pkg-out 2>&1 | tee pkg-build.log
+          "$TOOL" pkg_validate --verbose pkg-out/*.pkg 2>&1 | tee -a pkg-build.log || true
+          ls -la pkg-out
+          test -n "$(ls pkg-out/*.pkg 2>/dev/null)" \
+            || { echo "::error::PKG не создан. См. pkg-build.log"; exit 1; }
+
+      - name: Rename PKG
+        run: |
+          set -e
+          mkdir -p out
+          cp pkg-out/*.pkg out/prism-diag.pkg
 
       - name: Collect artifacts
         if: always()
         run: |
           mkdir -p out
-          cp project/build/eboot.elf project/build/eboot.bin out/ 2>/dev/null || true
-          cp build.log pkg-help.log out/ 2>/dev/null || true
-          find pkg -type f -exec cp --parents {} out/ \; 2>/dev/null || true
-          ls -laR out | head -n 200
+          cp project/build/eboot.elf out/ 2>/dev/null || true
+          cp build.log sfo.log pkg-build.log out/ 2>/dev/null || true
+          ls -la out
 
       - uses: actions/upload-artifact@v5
         if: always()
         with:
-          name: prism-ps4-diag
+          name: prism-diag-pkg
           path: out/
           if-no-files-found: warn
