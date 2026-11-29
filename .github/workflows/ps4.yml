@@ -3,7 +3,14 @@ name: Build PS4 diag PKG
 on:
   push:
     branches: [main]
-    paths: ['ps4/**', '.github/workflows/ps4.yml']
+    paths:
+      - 'ps4/**'
+      - '.github/workflows/ps4.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'ps4/**'
+      - '.github/workflows/ps4.yml'
   workflow_dispatch:
 
 permissions:
@@ -24,7 +31,7 @@ jobs:
             --jq '.[] | .tag_name as $t | .assets[] | "\($t) \(.name) \(.browser_download_url)"' \
             | tee assets.txt
           URL=$(grep -E '\.(tar\.gz|zip)' assets.txt | head -n1 | awk '{print $3}')
-          test -n "$URL" || { echo "::error::В релизах OpenOrbis нет архивов. Список выше в логе."; exit 1; }
+          test -n "$URL" || { echo "::error::В релизах OpenOrbis нет архивов."; exit 1; }
           echo "TOOLCHAIN_URL=$URL" >> "$GITHUB_ENV"
           echo "Выбран архив: $URL"
 
@@ -43,12 +50,9 @@ jobs:
               ;;
           esac
           INC=$(find ci-ooz/sdk -type d -path '*/include/orbis' | head -n1)
-          test -n "$INC" || { echo "::error::В архиве нет include/orbis. Содержимое:"; find ci-ooz/sdk -maxdepth 3 | head -n 80; exit 1; }
+          test -n "$INC" || { echo "::error::В архиве нет include/orbis"; find ci-ooz/sdk -maxdepth 3; exit 1; }
           ROOT=$(dirname "$(dirname "$INC")")
-          echo "Корень тулчейна: $ROOT"
           mv "$ROOT" ci-ooz/sdk-root
-          ls -la ci-ooz/sdk-root | head -n 40
-          ls -la ci-ooz/sdk-root/bin/linux 2>/dev/null || echo "bin/linux не найден"
 
       - name: Write Dockerfile for toolchain image
         run: |
@@ -69,30 +73,15 @@ jobs:
           EOF
 
       - name: Build toolchain image
-        shell: bash
         run: |
           set -o pipefail
           docker build --progress=plain -t openorbis ci-ooz 2>&1 | tee docker-build.log
-          if ! docker image inspect openorbis >/dev/null 2>&1; then
-            echo "::error::Образ не собран. Конец лога:"
-            tail -n 150 docker-build.log
-            exit 1
-          fi
-
-      - name: Check toolchain inside image
-        run: |
-          docker run --rm openorbis bash -c '
-            echo "OO_PS4_TOOLCHAIN=$OO_PS4_TOOLCHAIN"
-            ls "$OO_PS4_TOOLCHAIN" | head -n 40
-            ls "$OO_PS4_TOOLCHAIN/bin/linux" | head -n 40
-            which clang create-fself create-gp4 2>/dev/null || echo "инструменты в PATH не найдены"
-          '
+          docker image inspect openorbis >/dev/null 2>&1
 
       - name: Clone OpenOrbis repo for sample project
         run: |
           git clone --depth 1 --recursive \
             https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git ooz/src
-          ls -la ooz/src/samples/hello_world
 
       - name: Prepare project from hello_world sample
         run: |
@@ -106,15 +95,26 @@ jobs:
             rm -f build/*.c
             cp ps4/src/*.c build/
           fi
-          ls -R build | head -n 80
 
       - name: Build PKG inside container
-        shell: bash
         run: |
           set -o pipefail
           docker run --rm -v "$GITHUB_WORKSPACE/build:/project" -w /project openorbis \
             bash -c 'make' 2>&1 | tee build.log
-          test -n "$(find build -name '*.pkg' -print -quit)" \
-            || { echo "::error::PKG не создан. Конец build.log:"; tail -n 100 build.log; exit 1; }
+          test -n "$(find build -name '*.pkg' -print -quit)"
 
       - name: Collect PKG
+        run: |
+          mkdir -p out
+          cp "$(find build -name '*.pkg' -print -quit)" out/PRISM_DIAG.pkg
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: prism-ps4-diag
+          path: |
+            out/PRISM_DIAG.pkg
+            build.log
+            docker-build.log
+            assets.txt
+          if-no-files-found: warn
