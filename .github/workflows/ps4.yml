@@ -58,9 +58,16 @@ jobs:
           tar -xJf work/llvm.tar.xz -C work/llvm --strip-components=1
           LLVM_BIN="$GITHUB_WORKSPACE/work/llvm/bin"
           echo "LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
-          # Проверяем по полному пути: PATH из GITHUB_PATH в этом же шаге ещё не работает
           "$LLVM_BIN/clang" --version
           "$LLVM_BIN/ld.lld" --version
+
+      - name: Print SDK constant names (для исправлений)
+        run: |
+          set -o pipefail
+          grep -rhoE 'ORBIS_(SYSMODULE|KERNEL|HTTP|METHOD|SSL)[A-Z0-9_]*' \
+            "$OO_PS4_TOOLCHAIN/include" | sort -u > sdk-names.txt || true
+          wc -l sdk-names.txt
+          head -n 300 sdk-names.txt
 
       - name: Clone OpenOrbis sample project
         run: |
@@ -94,8 +101,11 @@ jobs:
           chmod +x project/build.sh
 
       - name: Build ELF
+        shell: bash
         working-directory: project
-        run: ./build.sh 2>&1 | tee ../build.log
+        run: |
+          set -o pipefail
+          ./build.sh 2>&1 | tee ../build.log
 
       - name: Show PKG tool help (для следующего шага)
         continue-on-error: true
@@ -111,7 +121,7 @@ jobs:
         run: |
           mkdir -p out
           cp project/build/eboot.elf out/ 2>/dev/null || true
-          cp build.log pkg.log out/ 2>/dev/null || true
+          cp build.log pkg.log sdk-names.txt out/ 2>/dev/null || true
           ls -la out
 
       - uses: actions/upload-artifact@v5
