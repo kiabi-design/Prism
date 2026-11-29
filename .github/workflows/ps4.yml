@@ -61,12 +61,20 @@ jobs:
           "$LLVM_BIN/clang" --version
           "$LLVM_BIN/ld.lld" --version
 
-      - name: Print SDK constant names (для исправлений)
+      - name: Discover packaging tools and resources in SDK
         run: |
           set -o pipefail
-          grep -rhoE 'ORBIS_(SYSMODULE|KERNEL|HTTP|METHOD|SSL)[A-Z0-9_]*' \
-            "$OO_PS4_TOOLCHAIN/include" | sort -u > sdk-names.txt || true
-          wc -l sdk-names.txt
+          {
+            echo "=== bin/linux ==="
+            ls -la "$OO_PS4_TOOLCHAIN/bin/linux"
+            echo "=== все исполняемые/утилиты в SDK (pub/pkg/sfo/gp4) ==="
+            find "$OO_PS4_TOOLCHAIN" -iname '*pub*' -o -iname '*pkg*' -o -iname '*sfo*' -o -iname '*gp4*' | sort
+            echo "=== ресурсы: prx, sprx, param.sfo, icon0.png, right.sprx ==="
+            find "$OO_PS4_TOOLCHAIN" \( -name '*.prx' -o -name '*.sprx' -o -name 'param.sfo' -o -name 'icon0.png' -o -name 'right.sprx' \) | sort
+            echo "=== samples/hello_world (sce_sys, sce_module) ==="
+            find work/oo-src/samples/hello_world -path '*sce_*' | head -n 100 || true
+          } | tee tools.txt
+        continue-on-error: true
 
       - name: Clone OpenOrbis sample project
         run: |
@@ -132,7 +140,7 @@ jobs:
         run: |
           mkdir -p out
           cp project/build/eboot.elf project/build/eboot.bin out/ 2>/dev/null || true
-          cp build.log pkg.log sdk-names.txt out/ 2>/dev/null || true
+          cp build.log pkg.log sdk-names.txt tools.txt out/ 2>/dev/null || true
           ls -la out
 
       - uses: actions/upload-artifact@v5
