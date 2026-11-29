@@ -9,102 +9,65 @@ on:
 permissions:
   contents: write
 
-env:
-  OO_DIR: ${{ github.workspace }}/ooz
-
 jobs:
   pkg:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install build dependencies
+      - name: Clone OpenOrbis toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build git \
-            python3 zlib1g-dev libxml2-dev libssl-dev
+          git clone --depth 1 --recursive \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git ooz/src
+          echo "--- Dockerfile:"
+          ls -la ooz/src/Dockerfile
+          echo "--- шаблон hello_world:"
+          ls -la ooz/src/samples/hello_world
 
-      - name: Restore OpenOrbis cache
-        id: cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.OO_DIR }}
-          key: openorbis-v1
-
-      - name: Get OpenOrbis toolchain (release or source)
-        if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Build toolchain image from repo Dockerfile
         run: |
-          set -x
-          mkdir -p "$OO_DIR"
-          echo "--- релизы OpenOrbis:"
-          gh release list -R OpenOrbis/OpenOrbis-PS4-Toolchain --limit 5 || true
-          if gh release download -R OpenOrbis/OpenOrbis-PS4-Toolchain \
-               -p '*inux*' -D "$RUNNER_TEMP/oo-rel" 2>/dev/null; then
-            echo "--- скачан релиз:"
-            ls -la "$RUNNER_TEMP/oo-rel"
-            for f in "$RUNNER_TEMP"/oo-rel/*; do
-              case "$f" in
-                *.tar.gz|*.tgz) tar -xzf "$f" -C "$OO_DIR" ;;
-                *.zip) unzip -q "$f" -d "$OO_DIR" ;;
-              esac
-            done
-          else
-            echo "--- релиза нет, собираю из исходников"
-            git clone --depth 1 --recursive \
-              https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git "$OO_DIR/src"
-            echo "--- README тулчейна (команды сборки):"
-            cat "$OO_DIR/src/README.md" | head -n 150
-            cd "$OO_DIR/src"
-            # Команды сборки берутся из README. Если их нет здесь, см. лог.
-            (test -f setup.sh && bash setup.sh) || true
-            (test -f Makefile && make -j"$(nproc)") || true
-            (test -f CMakeLists.txt && cmake -S . -B build -G Ninja && cmake --build build -j"$(nproc)") || true
-          fi
+          docker build --progress=plain -t openorbis ooz/src 2>&1 | tee docker-build.log
 
-      - name: Locate toolchain
+      - name: Check toolchain inside image
         run: |
-          OO=$(find "$OO_DIR" -name 'create-gp4*' -o -name 'orbis-clang*' 2>/dev/null \
-               | head -n1 | xargs -r dirname)
-          echo "OO_PS4_TOOLCHAIN=$OO" >> "$GITHUB_ENV"
-          echo "Найден тулчейн: ${OO:-НЕ НАЙДЕН}"
-          test -n "$OO" || { echo "::error::Тулчейн не найден. Смотрите лог шага выше."; find "$OO_DIR" -maxdepth 3 | head -n 200; exit 1; }
+          docker run --rm openorbis bash -c '
+            echo "OO_PS4_TOOLCHAIN=$OO_PS4_TOOLCHAIN"
+            ls "$OO_PS4_TOOLCHAIN" | head -n 40
+            which orbis-clang create-fself create-gp4 2>/dev/null || echo "инструменты в PATH не найдены"
+          '
 
-      - name: Prepare project from toolchain sample
+      - name: Prepare project from hello_world sample
         run: |
-          SAMPLE_MK=$(find "$OO_PS4_TOOLCHAIN" -path '*samples*' -name Makefile 2>/dev/null | head -n1)
-          echo "Шаблон: ${SAMPLE_MK:-НЕ НАЙДЕН}"
-          test -n "$SAMPLE_MK" || { echo "::error::Шаблон Makefile не найден"; exit 1; }
-          rm -rf build && mkdir build
-          cp -r "$(dirname "$SAMPLE_MK")/." build/
-          rm -rf build/src && mkdir -p build/src
+          rm -rf build
+          cp -r ooz/src/samples/hello_world build
+          test -d build/src || { echo "::error::В шаблоне нет папки src"; exit 1; }
+          rm -f build/src/*.c
           cp ps4/src/*.c build/src/
-          echo "--- содержимое проекта:"
-          find build -maxdepth 2 | head -n 100
+          echo "--- проект:"
+          ls -R build | head -n 80
 
-      - name: Build ELF and PKG
+      - name: Build PKG inside container
         run: |
-          cd build
-          make 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          docker run --rm -v "$GITHUB_WORKSPACE/build:/project" -w /project openorbis \
+            bash -c 'make' 2>&1 | tee build.log
           echo "--- результат:"
-          find . -name '*.pkg' -o -name '*.elf' -o -name '*.oelf' | head -n 50
+          find build -name '*.pkg' -print
+          test -n "$(find build -name '*.pkg' -print -quit)" \
+            || { echo "::error::PKG не создан. Смотрите build.log в артефактах."; exit 1; }
 
       - name: Collect PKG
-        id: pkg
         run: |
-          PKG=$(find build -name '*.pkg' | head -n1)
-          test -n "$PKG" || { echo "::error::PKG не создан. Смотрите build.log в артефактах."; exit 1; }
-          mkdir -p out && cp "$PKG" out/PRISM_DIAG.pkg
-          echo "file=out/PRISM_DIAG.pkg" >> "$GITHUB_OUTPUT"
+          mkdir -p out
+          cp "$(find build -name '*.pkg' -print -quit)" out/PRISM_DIAG.pkg
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v5
+        if: always()
         with:
           name: prism-ps4-diag
           path: |
             out/PRISM_DIAG.pkg
             build.log
+            docker-build.log
           if-no-files-found: warn
 
       - name: Release on tag
