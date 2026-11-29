@@ -87,7 +87,7 @@ jobs:
             -ffunction-sections -fdata-sections -O2 -Wall \
             -isystem "$OO/include" -c src/main.c -o build/main.o
           echo "=== проверка библиотек ==="
-          for lib in libSceSysmodule.so libSceHttp.so libSceSsl.so libkernel.so; do
+          for lib in libSceSysmodule.so libSceNet.so libSceHttp.so libSceSsl.so libkernel.so; do
             if [ ! -f "$OO/lib/$lib" ]; then
               echo "::error::Нет $OO/lib/$lib. Список lib:"
               ls "$OO/lib" | head -n 200
@@ -97,7 +97,7 @@ jobs:
           echo "=== линковка (только нужные библиотеки) ==="
           "$LLVM_BIN/ld.lld" build/main.o -o build/eboot.elf -m elf_x86_64 -pie \
             --script "$OO/link.x" --eh-frame-hdr -L"$OO/lib" \
-            "$OO/lib/crt1.o" -lSceSysmodule -lSceHttp -lSceSsl -lkernel -lc -lc++
+            "$OO/lib/crt1.o" -lSceSysmodule -lSceNet -lSceHttp -lSceSsl -lkernel -lc -lc++
           echo "=== NEEDED в ELF ==="
           "$LLVM_BIN/llvm-readelf" -d build/eboot.elf | grep NEEDED || true
           echo "=== create-fself -> eboot.bin ==="
