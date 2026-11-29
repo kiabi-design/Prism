@@ -66,21 +66,6 @@ jobs:
           git clone --depth 1 --branch $OO_TAG \
             https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
 
-      - name: Discover packaging tools and resources in SDK
-        run: |
-          set -o pipefail
-          {
-            echo "=== bin/linux ==="
-            ls -la "$OO_PS4_TOOLCHAIN/bin/linux"
-            echo "=== утилиты SDK (pub/pkg/sfo/gp4) ==="
-            find "$OO_PS4_TOOLCHAIN" \( -iname '*pub*' -o -iname '*pkg*' -o -iname '*sfo*' -o -iname '*gp4*' \) | sort
-            echo "=== ресурсы: prx, sprx, param.sfo, icon0.png, right.sprx ==="
-            find "$OO_PS4_TOOLCHAIN" \( -name '*.prx' -o -name '*.sprx' -o -name 'param.sfo' -o -name 'icon0.png' -o -name 'right.sprx' \) | sort
-            echo "=== samples/hello_world (sce_sys, sce_module) ==="
-            find work/oo-src/samples/hello_world -path '*sce_*' | head -n 100
-          } | tee tools.txt
-        continue-on-error: true
-
       - name: Create project folder (CI builds its own project)
         run: |
           set -e
@@ -126,22 +111,42 @@ jobs:
           set -o pipefail
           ./build.sh 2>&1 | tee ../build.log
 
-      - name: Show PKG tool help (для следующего шага)
+      - name: Stage PKG resources from SDK samples
+        run: |
+          set -e
+          S="$OO_PS4_TOOLCHAIN/samples"
+          rm -rf pkg && mkdir -p pkg/sce_sys/about pkg/sce_module
+          cp project/build/eboot.bin pkg/eboot.bin
+          # Шаблон param.sfo из образца клавиатуры (потом заменим title id)
+          cp "$S/keyboard/sce_sys/param.sfo" pkg/sce_sys/param.sfo
+          cp "$S/hello_world/sce_sys/icon0.png" pkg/sce_sys/icon0.png
+          cp "$S/hello_world/sce_sys/about/right.sprx" pkg/sce_sys/about/right.sprx
+          cp "$S/hello_world/sce_module/libc.prx" pkg/sce_module/libc.prx
+          cp "$S/hello_world/sce_module/libSceFios2.prx" pkg/sce_module/libSceFios2.prx
+          find pkg | sort
+
+      - name: Show PKG tool help and gp4 template (для следующего шага)
         continue-on-error: true
         run: |
+          set -o pipefail
           TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
-          echo "=== create-gp4 --help ===" | tee pkg.log
-          "$TOOLS/create-gp4" --help 2>&1 | tee -a pkg.log || true
-          echo "=== create-fself --help ===" | tee -a pkg.log
-          "$TOOLS/create-fself" --help 2>&1 | tee -a pkg.log || true
+          {
+            echo "=== PkgTool.Core --help ==="
+            "$TOOLS/PkgTool.Core" --help 2>&1 || true
+            echo "=== create-gp4 --help ==="
+            "$TOOLS/create-gp4" --help 2>&1 || true
+            echo "=== шаблон pkg.gp4 из samples/threading ==="
+            cat "$OO_PS4_TOOLCHAIN/samples/threading/pkg.gp4" 2>/dev/null || cat work/oo-src/samples/threading/pkg.gp4 || true
+          } | tee pkg-help.log
 
       - name: Collect artifacts
         if: always()
         run: |
           mkdir -p out
           cp project/build/eboot.elf project/build/eboot.bin out/ 2>/dev/null || true
-          cp build.log pkg.log tools.txt out/ 2>/dev/null || true
-          ls -la out
+          cp build.log pkg-help.log out/ 2>/dev/null || true
+          find pkg -type f -exec cp --parents {} out/ \; 2>/dev/null || true
+          ls -laR out | head -n 200
 
       - uses: actions/upload-artifact@v5
         if: always()
