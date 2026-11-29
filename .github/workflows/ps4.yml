@@ -66,22 +66,21 @@ jobs:
         run: |
           git clone --depth 1 --branch $OO_TAG \
             https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
-          echo "--- samples/hello_world:"
-          find work/oo-src/samples/hello_world -maxdepth 3 | head -n 80
 
       - name: Prepare project from hello_world sample
         run: |
           set -e
           rm -rf build
           cp -r work/oo-src/samples/hello_world build
-          SRC_DIR=$(find build -name 'main.c' -print -quit | xargs -r dirname)
-          test -n "$SRC_DIR" || { echo "::error::В шаблоне нет main.c"; find build | head -n 80; exit 1; }
-          echo "Исходники шаблона: $SRC_DIR"
           test -n "$(ls src/*.c 2>/dev/null)" || { echo "::error::В корне репозитория нет src/*.c"; ls -la src; exit 1; }
-          rm -f "$SRC_DIR"/*.c
-          cp src/*.c "$SRC_DIR"/
-          echo "--- проект после подстановки:"
-          find build -maxdepth 3 | head -n 80
+          echo "=== Makefile шаблона ==="
+          cat build/Makefile
+          echo "=== Исходники шаблона ==="
+          find build -name '*.c' -o -name '*.cpp' | head -n 50
+          echo "=== Наш main.c подставляем вместо main.cpp шаблона ==="
+          cp src/*.c build/hello_world/
+          mv build/hello_world/main.cpp build/hello_world/main.cpp.orig 2>/dev/null || true
+          cp build/hello_world/main.c build/hello_world/main.cpp 2>/dev/null || true
 
       - name: Build PKG
         shell: bash
@@ -91,7 +90,7 @@ jobs:
           make 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           cd "$GITHUB_WORKSPACE"
           test -n "$(find build -name '*.pkg' -print -quit)" \
-            || { echo "::error::PKG не создан. Конец build.log:"; tail -n 100 build.log; exit 1; }
+            || { echo "::error::PKG не создан. Конец build.log:"; tail -n 150 build.log; exit 1; }
 
       - name: Collect PKG
         run: |
