@@ -1,136 +1,137 @@
-name: Build PS4 diag PKG
+// Prism PS4 — диагностика этапа 1.
+// Проверяет: флешку, запись на флешку, HTTPS с Range.
+// Лог пишется в /mnt/usb0/prism/diag.log и выводится на экран.
 
-on:
-  push:
-    branches: [main]
-    paths: ['src/**', '.github/workflows/ps4.yml']
-  workflow_dispatch:
+#include <stdbool.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
-permissions:
-  contents: write
+#include <orbis/libkernel.h>
+#include <orbis/Http.h>
+#include <orbis/Ssl.h>
+#include <orbis/Sysmodule.h>
 
-env:
-  OO_TAG: v0.5.4
-  LLVM_VER: 18.1.8
+// Флаги открытия файла (совпадают с BSD/Linux)
+#define PRISM_O_RDONLY 0x0000
+#define PRISM_O_WRONLY 0x0001
+#define PRISM_O_CREAT  0x0200
+#define PRISM_O_TRUNC  0x0400
 
-jobs:
-  pkg:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v5
+// SCE_HTTP_HEADER_OVERWRITE = 1
+#define PRISM_HTTP_HEADER_OVERWRITE 1
 
-      - name: Find SDK archive in OpenOrbis release v0.5.4
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -o pipefail
-          gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/$OO_TAG \
-            --jq '.assets[] | "\(.name) \(.browser_download_url)"' | tee sdk-assets.txt
-          URL=$(grep -E '\.(tar\.gz|zip)' sdk-assets.txt | head -n1 | awk '{print $2}')
-          test -n "$URL" || { echo "::error::В релизе $OO_TAG нет архива SDK."; exit 1; }
-          echo "SDK_URL=$URL" >> "$GITHUB_ENV"
+#define TEST_URL  "https://superpsx.com/XXXXX"   // замените на вашу ссылку (ключ можно заменить на XXX)
+#define LOG_DIR   "/mnt/usb0/prism"
+#define LOG_FILE  LOG_DIR "/diag.log"
+#define TEST_FILE LOG_DIR "/write_test.bin"
 
-      - name: Download and unpack SDK
-        run: |
-          set -e
-          mkdir -p work/sdk
-          curl -fL "$SDK_URL" -o work/sdk-asset
-          case "$SDK_URL" in
-            *.zip) unzip -q work/sdk-asset -d work/sdk ;;
-            *)     tar -xzf work/sdk-asset -C work/sdk ;;
-          esac
-          INC=$(find work/sdk -type d -path '*/include/orbis' | head -n1)
-          test -n "$INC" || { echo "::error::В архиве нет include/orbis"; exit 1; }
-          ROOT=$(dirname "$(dirname "$INC")")
-          mv "$ROOT" work/ooz
-          chmod -R +x work/ooz/bin 2>/dev/null || true
-          echo "OO_PS4_TOOLCHAIN=$GITHUB_WORKSPACE/work/ooz" >> "$GITHUB_ENV"
+static int logfd = -1;
 
-      - name: Install LLVM 18.1.8 (Clang and LLD)
-        run: |
-          set -e
-          # LLVM 18.1.8 собран для Ubuntu 18.04 и нуждается в libtinfo.so.5
-          sudo apt-get update
-          sudo apt-get install -y libtinfo5
-          URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/clang+llvm-${LLVM_VER}-x86_64-linux-gnu-ubuntu-18.04.tar.xz"
-          curl -fL "$URL" -o work/llvm.tar.xz
-          mkdir -p work/llvm
-          tar -xJf work/llvm.tar.xz -C work/llvm --strip-components=1
-          LLVM_BIN="$GITHUB_WORKSPACE/work/llvm/bin"
-          echo "LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
-          "$LLVM_BIN/clang" --version
-          "$LLVM_BIN/ld.lld" --version
+static void logmsg(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    printf("%s", buf);
+    if (logfd >= 0) {
+        sceKernelWrite(logfd, buf, strlen(buf));
+    }
+}
 
-      - name: Print SDK constant names (для исправлений)
-        run: |
-          set -o pipefail
-          grep -rhoE 'ORBIS_(SYSMODULE|KERNEL|HTTP|METHOD|SSL)[A-Z0-9_]*' \
-            "$OO_PS4_TOOLCHAIN/include" | sort -u > sdk-names.txt || true
-          wc -l sdk-names.txt
+static void openLog(void) {
+    sceKernelMkdir(LOG_DIR, 0777);
+    logfd = sceKernelOpen(LOG_FILE, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
+}
 
-      - name: Clone OpenOrbis sample project
-        run: |
-          git clone --depth 1 --branch $OO_TAG \
-            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git work/oo-src
+static void checkStorage(void) {
+    const char *paths[] = {"/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3", "/data"};
+    for (int i = 0; i < 5; i++) {
+        int fd = sceKernelOpen(paths[i], PRISM_O_RDONLY, 0);
+        logmsg("[storage] %s: %s\n", paths[i], fd >= 0 ? "есть" : "нет");
+        if (fd >= 0) sceKernelClose(fd);
+    }
+}
 
-      - name: Create project folder (CI builds its own project)
-        run: |
-          set -e
-          rm -rf project
-          mkdir -p project/src
-          test -n "$(ls src/*.c 2>/dev/null)" || { echo "::error::Нет src/*.c"; exit 1; }
-          cp src/*.c project/src/
-          cat > project/build.sh << 'EOF'
-          #!/bin/bash
-          set -euo pipefail
-          OO="$OO_PS4_TOOLCHAIN"
-          TOOLS="$OO/bin/linux"
-          mkdir -p build
-          echo "=== компиляция ==="
-          "$LLVM_BIN/clang" -target x86_64-scei-ps4 -fPIC -fno-builtin \
-            -ffunction-sections -fdata-sections -O2 -Wall \
-            -isystem "$OO/include" -c src/main.c -o build/main.o
-          echo "=== линковка (только нужные библиотеки) ==="
-          "$LLVM_BIN/ld.lld" build/main.o -o build/eboot.elf -m elf_x86_64 -pie \
-            --script "$OO/link.x" --eh-frame-hdr -L"$OO/lib" \
-            "$OO/lib/crt1.o" -lSceHttp -lSceSsl -lkernel -lc -lc++
-          echo "=== NEEDED в ELF ==="
-          readoelf -d build/eboot.elf 2>/dev/null | grep NEEDED || \
-            "$LLVM_BIN/llvm-readelf" -d build/eboot.elf | grep NEEDED || true
-          echo "=== create-fself -> eboot.bin ==="
-          "$TOOLS/create-fself" -in build/eboot.elf -out build/eboot.oelf \
-            -eboot build/eboot.bin -ptype fake
-          ls -la build
-          EOF
-          chmod +x project/build.sh
+static int testWrite(void) {
+    const char data[16] = "PRISM-WRITE-OK!";
+    char back[16] = {0};
+    int fd = sceKernelOpen(TEST_FILE, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
+    if (fd < 0) {
+        logmsg("[write] файл не открылся для записи\n");
+        return -1;
+    }
+    sceKernelWrite(fd, data, 16);
+    sceKernelClose(fd);
 
-      - name: Build ELF and eboot.bin
-        shell: bash
-        working-directory: project
-        run: |
-          set -o pipefail
-          ./build.sh 2>&1 | tee ../build.log
+    fd = sceKernelOpen(TEST_FILE, PRISM_O_RDONLY, 0);
+    if (fd < 0) {
+        logmsg("[write] файл не открылся для чтения\n");
+        return -1;
+    }
+    sceKernelRead(fd, back, 16);
+    sceKernelClose(fd);
 
-      - name: Show PKG tool help (для следующего шага)
-        continue-on-error: true
-        run: |
-          TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
-          echo "=== create-gp4 --help ===" | tee pkg.log
-          "$TOOLS/create-gp4" --help 2>&1 | tee -a pkg.log || true
-          echo "=== create-fself --help ===" | tee -a pkg.log
-          "$TOOLS/create-fself" --help 2>&1 | tee -a pkg.log || true
+    bool ok = memcmp(data, back, 16) == 0;
+    logmsg("[write] запись/чтение: %s\n", ok ? "OK" : "ОШИБКА");
+    return ok ? 0 : -1;
+}
 
-      - name: Collect artifacts
-        if: always()
-        run: |
-          mkdir -p out
-          cp project/build/eboot.elf project/build/eboot.bin out/ 2>/dev/null || true
-          cp build.log pkg.log sdk-names.txt out/ 2>/dev/null || true
-          ls -la out
+static void checkHttpsRange(void) {
+    // Внутренние модули сети загружаем через Internal-вызов.
+    int m1 = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
+    int m2 = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL);
+    int m3 = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP);
+    logmsg("[sysmodule] net=%x ssl=%x http=%x\n", m1, m2, m3);
 
-      - uses: actions/upload-artifact@v5
-        if: always()
-        with:
-          name: prism-ps4-diag
-          path: out/
-          if-no-files-found: warn
+    int ssl = sceSslInit(256 * 1024);
+    // memId = 0: пул сети нужно создать через sceNet* (пример в samples/net_http SDK).
+    int http = sceHttpInit(0, ssl, 0);
+    logmsg("[http] ssl=%x http=%x\n", ssl, http);
+    if (ssl < 0 || http < 0) {
+        logmsg("[http] инициализация не удалась\n");
+        return;
+    }
+
+    int tpl = sceHttpCreateTemplate(http, "PrismPS4/0.1", ORBIS_HTTP_VERSION_1_1, 1);
+    int conn = sceHttpCreateConnectionWithURL(tpl, TEST_URL, true);
+    int req = sceHttpCreateRequestWithURL(conn, ORBIS_METHOD_GET, TEST_URL, 0);
+    if (req < 0) {
+        logmsg("[http] запрос не создан: %x\n", req);
+        return;
+    }
+
+    sceHttpAddRequestHeader(req, "Range", "bytes=0-15", PRISM_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "Accept-Encoding", "identity", PRISM_HTTP_HEADER_OVERWRITE);
+
+    int r = sceHttpSendRequest(req, NULL, 0);
+    if (r < 0) {
+        logmsg("[http] отправка не удалась: %x\n", r);
+        return;
+    }
+
+    int code = 0;
+    sceHttpGetStatusCode(req, &code);
+    logmsg("[http] статус: %d\n", code);
+    logmsg("[http] Range: %s\n", code == 206 ? "ПОДДЕРЖИВАЕТСЯ" : "НЕ подтверждён");
+
+    sceHttpDeleteRequest(req);
+    sceHttpDeleteConnection(conn);
+    sceHttpDeleteTemplate(tpl);
+    sceHttpTerm(http);
+    sceSslTerm(ssl);
+}
+
+int main(void) {
+    openLog();
+    logmsg("=== Prism PS4 diag ===\n");
+    checkStorage();
+    testWrite();
+    checkHttpsRange();
+    logmsg("=== конец ===\n");
+    sceKernelSleep(60);
+    if (logfd >= 0) sceKernelClose(logfd);
+    return 0;
+}
