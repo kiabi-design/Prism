@@ -91,10 +91,18 @@ jobs:
           "$LLVM_BIN/clang" -target x86_64-scei-ps4 -fPIC -fno-builtin \
             -ffunction-sections -fdata-sections -O2 -Wall \
             -isystem "$OO/include" -c src/main.c -o build/main.o
+          echo "=== библиотеки SDK ==="
+          LIBS=""
+          for f in "$OO"/lib/libSce*.a; do
+            [ -f "$f" ] || continue
+            n=$(basename "$f" .a)
+            LIBS="$LIBS -l${n#lib}"
+          done
+          echo "$LIBS"
           echo "=== линковка ==="
           "$LLVM_BIN/ld.lld" build/main.o -o build/eboot.elf -m elf_x86_64 -pie \
             --script "$OO/link.x" --eh-frame-hdr -L"$OO/lib" \
-            -lc -lkernel -lc++ "$OO/lib/crt1.o"
+            -lc -lkernel -lc++ $LIBS "$OO/lib/crt1.o"
           echo "=== инструменты SDK ==="
           ls "$TOOLS"
           EOF
