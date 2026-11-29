@@ -4,12 +4,12 @@ on:
   push:
     branches: [main]
     paths:
-      - 'ps4/**'
+      - 'src/**'
       - '.github/workflows/ps4.yml'
   pull_request:
     branches: [main]
     paths:
-      - 'ps4/**'
+      - 'src/**'
       - '.github/workflows/ps4.yml'
   workflow_dispatch:
 
@@ -39,82 +39,4 @@ jobs:
         run: |
           set -e
           mkdir -p ci-ooz/dl ci-ooz/sdk
-          curl -fSL --retry 3 --retry-delay 2 "$TOOLCHAIN_URL" -o ci-ooz/dl/asset
-          case "$TOOLCHAIN_URL" in
-            *.zip)
-              command -v unzip >/dev/null || (sudo apt-get update && sudo apt-get install -y unzip)
-              unzip -q ci-ooz/dl/asset -d ci-ooz/sdk
-              ;;
-            *)
-              tar -xzf ci-ooz/dl/asset -C ci-ooz/sdk
-              ;;
-          esac
-          INC=$(find ci-ooz/sdk -type d -path '*/include/orbis' | head -n1)
-          test -n "$INC" || { echo "::error::В архиве нет include/orbis"; find ci-ooz/sdk -maxdepth 3; exit 1; }
-          ROOT=$(dirname "$(dirname "$INC")")
-          mv "$ROOT" ci-ooz/sdk-root
-
-      - name: Write Dockerfile for toolchain image
-        run: |
-          cat > ci-ooz/Dockerfile << 'EOF'
-          FROM ubuntu:20.04
-          ENV DEBIAN_FRONTEND=noninteractive
-          RUN apt-get update && \
-              apt-get install -y --no-install-recommends \
-                build-essential make ca-certificates \
-                clang-12 lld-12 llvm-12 libicu66 libssl1.1 && \
-              rm -rf /var/lib/apt/lists/* && \
-              ln -sf /usr/bin/clang-12 /usr/local/bin/clang && \
-              ln -sf /usr/bin/clang-12 /usr/local/bin/clang++
-          COPY sdk-root /opt/ooz
-          RUN chmod -R a+rx /opt/ooz/bin 2>/dev/null || true
-          ENV OO_PS4_TOOLCHAIN=/opt/ooz
-          ENV PATH=/opt/ooz/bin/linux:$PATH
-          EOF
-
-      - name: Build toolchain image
-        run: |
-          set -o pipefail
-          docker build --progress=plain -t openorbis ci-ooz 2>&1 | tee docker-build.log
-          docker image inspect openorbis >/dev/null 2>&1
-
-      - name: Clone OpenOrbis repo for sample project
-        run: |
-          git clone --depth 1 --recursive \
-            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git ooz/src
-
-      - name: Prepare project from hello_world sample
-        run: |
-          set -e
-          rm -rf build
-          cp -r ooz/src/samples/hello_world build
-          if [ -d build/src ]; then
-            rm -f build/src/*.c
-            cp ps4/src/*.c build/src/
-          else
-            rm -f build/*.c
-            cp ps4/src/*.c build/
-          fi
-
-      - name: Build PKG inside container
-        run: |
-          set -o pipefail
-          docker run --rm -v "$GITHUB_WORKSPACE/build:/project" -w /project openorbis \
-            bash -c 'make' 2>&1 | tee build.log
-          test -n "$(find build -name '*.pkg' -print -quit)"
-
-      - name: Collect PKG
-        run: |
-          mkdir -p out
-          cp "$(find build -name '*.pkg' -print -quit)" out/PRISM_DIAG.pkg
-
-      - uses: actions/upload-artifact@v5
-        if: always()
-        with:
-          name: prism-ps4-diag
-          path: |
-            out/PRISM_DIAG.pkg
-            build.log
-            docker-build.log
-            assets.txt
-          if-no-files-found: warn
+          curl -fSL --retry 3 --retry-delay 2 "$TOOLCHAIN_URL" -o ci-
