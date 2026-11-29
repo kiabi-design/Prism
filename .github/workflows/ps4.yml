@@ -73,14 +73,17 @@ jobs:
           rm -rf build
           cp -r work/oo-src/samples/hello_world build
           test -n "$(ls src/*.c 2>/dev/null)" || { echo "::error::В корне репозитория нет src/*.c"; ls -la src; exit 1; }
-          echo "=== Makefile шаблона ==="
-          cat build/Makefile
-          echo "=== Исходники шаблона ==="
-          find build -name '*.c' -o -name '*.cpp' | head -n 50
-          echo "=== Наш main.c подставляем вместо main.cpp шаблона ==="
           cp src/*.c build/hello_world/
-          mv build/hello_world/main.cpp build/hello_world/main.cpp.orig 2>/dev/null || true
-          cp build/hello_world/main.c build/hello_world/main.cpp 2>/dev/null || true
+
+      - name: Show Makefile and build plan
+        working-directory: build
+        run: |
+          echo "=== Makefile ==="
+          cat Makefile
+          echo "=== Дерево проекта ==="
+          find . -maxdepth 3 -not -path '*/.git*' | sort
+          echo "=== План сборки (make -n) ==="
+          make -n 2>&1 | head -n 200 || true
 
       - name: Build PKG
         shell: bash
