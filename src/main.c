@@ -35,14 +35,14 @@ static void logmsg(const char *fmt, ...) {
 static void openLog(void) {
     sceKernelMkdir(LOG_DIR, 0777);
     logfd = sceKernelOpen(LOG_FILE,
-                          SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC,
+                          ORBIS_KERNEL_O_WRONLY | ORBIS_KERNEL_O_CREAT | ORBIS_KERNEL_O_TRUNC,
                           0777);
 }
 
 static void checkStorage(void) {
     const char *paths[] = {"/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3", "/data"};
     for (int i = 0; i < 5; i++) {
-        int fd = sceKernelOpen(paths[i], SCE_KERNEL_O_RDONLY, 0);
+        int fd = sceKernelOpen(paths[i], ORBIS_KERNEL_O_RDONLY, 0);
         logmsg("[storage] %s: %s\n", paths[i], fd >= 0 ? "есть" : "нет");
         if (fd >= 0) sceKernelClose(fd);
     }
@@ -52,7 +52,7 @@ static int testWrite(void) {
     const char data[16] = "PRISM-WRITE-OK!";
     char back[16] = {0};
     int fd = sceKernelOpen(TEST_FILE,
-                           SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC,
+                           ORBIS_KERNEL_O_WRONLY | ORBIS_KERNEL_O_CREAT | ORBIS_KERNEL_O_TRUNC,
                            0777);
     if (fd < 0) {
         logmsg("[write] файл не открылся для записи\n");
@@ -61,7 +61,7 @@ static int testWrite(void) {
     sceKernelWrite(fd, data, 16);
     sceKernelClose(fd);
 
-    fd = sceKernelOpen(TEST_FILE, SCE_KERNEL_O_RDONLY, 0);
+    fd = sceKernelOpen(TEST_FILE, ORBIS_KERNEL_O_RDONLY, 0);
     if (fd < 0) {
         logmsg("[write] файл не открылся для чтения\n");
         return -1;
@@ -75,27 +75,28 @@ static int testWrite(void) {
 }
 
 static void checkHttpsRange(void) {
-    sceSysmoduleLoadModule(SCE_SYSMODULE_HTTP);
-    sceSysmoduleLoadModule(SCE_SYSMODULE_SSL);
+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_HTTP);
+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_SSL);
 
     int ssl = sceSslInit(256 * 1024);
-    int http = sceHttpInit(ssl, 0, 0, 0);
+    // memId = 0: пул сети нужно создать через sceNet* (пример в samples/net_http SDK).
+    int http = sceHttpInit(0, ssl, 0);
     logmsg("[http] ssl=%x http=%x\n", ssl, http);
     if (ssl < 0 || http < 0) {
         logmsg("[http] инициализация не удалась\n");
         return;
     }
 
-    int tpl = sceHttpCreateTemplate(http, "PrismPS4/0.1", SCE_HTTP_VERSION_1_1, 1);
+    int tpl = sceHttpCreateTemplate(http, "PrismPS4/0.1", ORBIS_HTTP_VERSION_1_1, 1);
     int conn = sceHttpCreateConnectionWithURL(tpl, TEST_URL, true);
-    int req = sceHttpCreateRequestWithURL(conn, SCE_HTTP_METHOD_GET, TEST_URL, 0);
+    int req = sceHttpCreateRequestWithURL(conn, ORBIS_HTTP_METHOD_GET, TEST_URL, 0);
     if (req < 0) {
         logmsg("[http] запрос не создан: %x\n", req);
         return;
     }
 
-    sceHttpAddRequestHeader(req, "Range", "bytes=0-15", SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(req, "Accept-Encoding", "identity", SCE_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "Range", "bytes=0-15", ORBIS_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "Accept-Encoding", "identity", ORBIS_HTTP_HEADER_OVERWRITE);
 
     int r = sceHttpSendRequest(req, NULL, 0);
     if (r < 0) {
