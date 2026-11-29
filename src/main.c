@@ -1,6 +1,6 @@
 // Prism PS4 — диагностика этапа 1.
-// Проверяет: флешку, запись на флешку, HTTPS с Range.
-// Лог пишется в /mnt/usb0/prism/diag.log и выводится на экран.
+// Проверяет: хранилище, запись, HTTPS с Range.
+// Лог буферизуется в памяти и пишется в первую доступную папку.
 
 #include <stdbool.h>
 #include <stdarg.h>
@@ -13,7 +13,6 @@
 #include <orbis/Ssl.h>
 #include <orbis/Sysmodule.h>
 
-// Флаги открытия файла (совпадают с BSD/Linux)
 #define PRISM_O_RDONLY 0x0000
 #define PRISM_O_WRONLY 0x0001
 #define PRISM_O_CREAT  0x0200
@@ -22,18 +21,29 @@
 // SCE_HTTP_HEADER_OVERWRITE = 1
 #define PRISM_HTTP_HEADER_OVERWRITE 1
 
-// Публичная sceSysmoduleLoadModule принимает uint16_t id.
-// Младшие 16 бит внутренних констант ORBIS_SYSMODULE_INTERNAL_* — номер модуля.
 #define PRISM_MOD_NET  ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_NET  & 0xFFFF))
 #define PRISM_MOD_SSL  ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_SSL  & 0xFFFF))
 #define PRISM_MOD_HTTP ((uint16_t)(ORBIS_SYSMODULE_INTERNAL_HTTP & 0xFFFF))
 
-#define TEST_URL  "https://superpsx.com/XXXXX"   // замените на вашу ссылку (ключ можно заменить на XXX)
-#define LOG_DIR   "/mnt/usb0/prism"
-#define LOG_FILE  LOG_DIR "/diag.log"
-#define TEST_FILE LOG_DIR "/write_test.bin"
+#define TEST_URL "https://superpsx.com/XXXXX"   // замените на вашу ссылку (ключ можно заменить на XXX)
 
+// Папки по приоритету. /user/data доступна homebrew-приложениям, /data может быть закрыта.
+static const char *CANDIDATE_DIRS[] = {
+    "/user/data/prism",
+    "/data/prism",
+    "/mnt/usb0/prism",
+    "/mnt/usb1/prism",
+};
+#define N_DIRS (sizeof(CANDIDATE_DIRS) / sizeof(CANDIDATE_DIRS[0]))
+
+static char g_dir[128] = "";
+static char g_logPath[160] = "";
+static char g_testPath[160] = "";
 static int logfd = -1;
+
+// Сообщения до открытия файла копятся здесь и затем пишутся в файл.
+static char pending[8192];
+static size_t pendingLen = 0;
 
 static void logmsg(const char *fmt, ...) {
     char buf[512];
@@ -42,39 +52,77 @@ static void logmsg(const char *fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     printf("%s", buf);
+    size_t n = strlen(buf);
     if (logfd >= 0) {
-        sceKernelWrite(logfd, buf, strlen(buf));
+        sceKernelWrite(logfd, buf, n);
+    } else if (pendingLen + n < sizeof(pending)) {
+        memcpy(pending + pendingLen, buf, n);
+        pendingLen += n;
     }
 }
 
+// Пытается открыть папку и записать пробный файл. Возвращает true при успехе.
+static bool tryDir(const char *dir) {
+    int mk = sceKernelMkdir(dir, 0777);
+    char probe[200];
+    snprintf(probe, sizeof(probe), "%s/.probe", dir);
+    int fd = sceKernelOpen(probe, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
+    logmsg("[dir] %s: mkdir=%x open=%x\n", dir, mk, fd);
+    if (fd < 0) {
+        return false;
+    }
+    sceKernelWrite(fd, "ok", 2);
+    sceKernelClose(fd);
+    strncpy(g_dir, dir, sizeof(g_dir) - 1);
+    return true;
+}
+
 static void openLog(void) {
-    sceKernelMkdir(LOG_DIR, 0777);
-    logfd = sceKernelOpen(LOG_FILE, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
+    bool found = false;
+    for (size_t i = 0; i < N_DIRS && !found; i++) {
+        found = tryDir(CANDIDATE_DIRS[i]);
+    }
+    if (!found) {
+        printf("[dir] нет доступной папки\n");
+        return;
+    }
+    snprintf(g_logPath, sizeof(g_logPath), "%s/diag.log", g_dir);
+    snprintf(g_testPath, sizeof(g_testPath), "%s/write_test.bin", g_dir);
+    logfd = sceKernelOpen(g_logPath, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
+    if (logfd >= 0 && pendingLen > 0) {
+        sceKernelWrite(logfd, pending, pendingLen);
+        pendingLen = 0;
+    }
+    printf("[dir] папка логов: %s, файл лога: %x\n", g_dir, logfd);
 }
 
 static void checkStorage(void) {
-    const char *paths[] = {"/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3", "/data"};
+    const char *paths[] = {"/user", "/data", "/mnt/usb0", "/mnt/usb1", "/app0"};
     for (int i = 0; i < 5; i++) {
         int fd = sceKernelOpen(paths[i], PRISM_O_RDONLY, 0);
-        logmsg("[storage] %s: %s\n", paths[i], fd >= 0 ? "есть" : "нет");
+        logmsg("[storage] %s: %s (%x)\n", paths[i], fd >= 0 ? "есть" : "нет", fd);
         if (fd >= 0) sceKernelClose(fd);
     }
 }
 
 static int testWrite(void) {
+    if (g_testPath[0] == '\0') {
+        logmsg("[write] пропущено: нет папки\n");
+        return -1;
+    }
     const char data[16] = "PRISM-WRITE-OK!";
     char back[16] = {0};
-    int fd = sceKernelOpen(TEST_FILE, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
+    int fd = sceKernelOpen(g_testPath, PRISM_O_WRONLY | PRISM_O_CREAT | PRISM_O_TRUNC, 0777);
     if (fd < 0) {
-        logmsg("[write] файл не открылся для записи\n");
+        logmsg("[write] файл не открылся для записи: %x\n", fd);
         return -1;
     }
     sceKernelWrite(fd, data, 16);
     sceKernelClose(fd);
 
-    fd = sceKernelOpen(TEST_FILE, PRISM_O_RDONLY, 0);
+    fd = sceKernelOpen(g_testPath, PRISM_O_RDONLY, 0);
     if (fd < 0) {
-        logmsg("[write] файл не открылся для чтения\n");
+        logmsg("[write] файл не открылся для чтения: %x\n", fd);
         return -1;
     }
     sceKernelRead(fd, back, 16);
@@ -130,8 +178,8 @@ static void checkHttpsRange(void) {
 }
 
 int main(void) {
-    openLog();
     logmsg("=== Prism PS4 diag ===\n");
+    openLog();
     checkStorage();
     testWrite();
     checkHttpsRange();
