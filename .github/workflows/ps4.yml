@@ -15,20 +15,61 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Clone OpenOrbis toolchain
+      - name: List OpenOrbis release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git clone --depth 1 --recursive \
-            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git ooz/src
-          ls -la ooz/src/Dockerfile
-          ls -la ooz/src/samples/hello_world
+          set -o pipefail
+          gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases --paginate \
+            --jq '.[] | .tag_name as $t | .assets[] | "\($t) \(.name) \(.browser_download_url)"' \
+            | tee assets.txt
+          URL=$(grep -E '\.(tar\.gz|zip)' assets.txt | head -n1 | awk '{print $3}')
+          test -n "$URL" || { echo "::error::В релизах OpenOrbis нет архивов. Список выше в логе."; exit 1; }
+          echo "TOOLCHAIN_URL=$URL" >> "$GITHUB_ENV"
+          echo "Выбран архив: $URL"
 
-      - name: Build toolchain image from repo Dockerfile
+      - name: Download and unpack toolchain
+        run: |
+          set -e
+          mkdir -p ci-ooz/dl ci-ooz/sdk
+          curl -fL "$TOOLCHAIN_URL" -o ci-ooz/dl/asset
+          case "$TOOLCHAIN_URL" in
+            *.zip) unzip -q ci-ooz/dl/asset -d ci-ooz/sdk ;;
+            *)     tar -xzf ci-ooz/dl/asset -C ci-ooz/sdk ;;
+          esac
+          INC=$(find ci-ooz/sdk -type d -path '*/include/orbis' | head -n1)
+          test -n "$INC" || { echo "::error::В архиве нет include/orbis. Содержимое:"; find ci-ooz/sdk -maxdepth 3 | head -n 80; exit 1; }
+          ROOT=$(dirname "$(dirname "$INC")")
+          echo "Корень тулчейна: $ROOT"
+          mv "$ROOT" ci-ooz/sdk-root
+          ls -la ci-ooz/sdk-root | head -n 40
+          ls -la ci-ooz/sdk-root/bin/linux 2>/dev/null || echo "bin/linux не найден"
+
+      - name: Write Dockerfile for toolchain image
+        run: |
+          cat > ci-ooz/Dockerfile << 'EOF'
+          FROM ubuntu:20.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && \
+              apt-get install -y --no-install-recommends \
+                build-essential make ca-certificates \
+                clang-12 lld-12 llvm-12 libicu66 libssl1.1 && \
+              rm -rf /var/lib/apt/lists/* && \
+              ln -sf /usr/bin/clang-12 /usr/local/bin/clang && \
+              ln -sf /usr/bin/clang-12 /usr/local/bin/clang++
+          COPY sdk-root /opt/ooz
+          RUN chmod -R a+rx /opt/ooz/bin 2>/dev/null || true
+          ENV OO_PS4_TOOLCHAIN=/opt/ooz
+          ENV PATH=/opt/ooz/bin/linux:$PATH
+          EOF
+
+      - name: Build toolchain image
         shell: bash
         run: |
           set -o pipefail
-          docker build --progress=plain -t openorbis ooz/src 2>&1 | tee docker-build.log
+          docker build --progress=plain -t openorbis ci-ooz 2>&1 | tee docker-build.log
           if ! docker image inspect openorbis >/dev/null 2>&1; then
-            echo "::error::Образ openorbis не собран. Конец лога сборки:"
+            echo "::error::Образ не собран. Конец лога:"
             tail -n 150 docker-build.log
             exit 1
           fi
@@ -38,8 +79,15 @@ jobs:
           docker run --rm openorbis bash -c '
             echo "OO_PS4_TOOLCHAIN=$OO_PS4_TOOLCHAIN"
             ls "$OO_PS4_TOOLCHAIN" | head -n 40
-            which orbis-clang create-fself create-gp4 2>/dev/null || echo "инструменты в PATH не найдены"
+            ls "$OO_PS4_TOOLCHAIN/bin/linux" | head -n 40
+            which clang create-fself create-gp4 2>/dev/null || echo "инструменты в PATH не найдены"
           '
+
+      - name: Clone OpenOrbis repo for sample project
+        run: |
+          git clone --depth 1 --recursive \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git ooz/src
+          ls -la ooz/src/samples/hello_world
 
       - name: Prepare project from hello_world sample
         run: |
@@ -57,7 +105,7 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE/build:/project" -w /project openorbis \
             bash -c 'make' 2>&1 | tee build.log
           test -n "$(find build -name '*.pkg' -print -quit)" \
-            || { echo "::error::PKG не создан. Смотрите build.log в артефактах."; tail -n 100 build.log; exit 1; }
+            || { echo "::error::PKG не создан. Конец build.log:"; tail -n 100 build.log; exit 1; }
 
       - name: Collect PKG
         run: |
@@ -72,6 +120,7 @@ jobs:
             out/PRISM_DIAG.pkg
             build.log
             docker-build.log
+            assets.txt
           if-no-files-found: warn
 
       - name: Release on tag
